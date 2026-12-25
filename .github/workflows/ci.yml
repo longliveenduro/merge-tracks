@@ -48,10 +48,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Clippy ausführen
-        run: cargo clippy --workspace --all-targets -- -D warnings -D clippy::cognitive_complexity
+        run: cargo clippy --workspace --exclude merge-tracks-gui --all-targets -- -D warnings -D clippy::cognitive_complexity
 
   test:
-    name: Build & Tests (inkl. FFmpeg)
+    name: Build & Tests (Core & CLI inkl. FFmpeg)
     runs-on: ubuntu-latest
     steps:
       - name: Repository auschecken
@@ -71,10 +71,40 @@ jobs:
           ffprobe -version
 
       - name: Workspace bauen
-        run: cargo build --workspace --all-targets
+        run: cargo build --workspace --exclude merge-tracks-gui --all-targets
 
       - name: Tests ausführen
-        run: cargo test --workspace
+        run: cargo test --workspace --exclude merge-tracks-gui
+
+  gui:
+    name: Wayland-GUI (GTK4/Libadwaita/Relm4)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v7
+
+      - name: Rust-Toolchain einrichten
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust-Cache laden
+        uses: Swatinem/rust-cache@v2
+
+      - name: GTK4-, Libadwaita- und FFmpeg-Abhängigkeiten installieren
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev pkg-config ffmpeg
+          pkg-config --modversion gtk4 libadwaita-1
+
+      - name: Clippy für merge-tracks-gui ausführen
+        run: cargo clippy -p merge-tracks-gui --all-targets -- -D warnings -D clippy::cognitive_complexity
+
+      - name: merge-tracks-gui bauen
+        run: cargo build -p merge-tracks-gui --all-targets
+
+      - name: Headless-Tests für merge-tracks-gui ausführen
+        run: cargo test -p merge-tracks-gui
 
   complexity:
     name: Zyklomatische Komplexität (lizard, CCN <= 8)

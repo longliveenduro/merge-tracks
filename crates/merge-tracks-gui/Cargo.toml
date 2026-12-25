@@ -9,6 +9,14 @@ publish = false
 
 [dependencies]
 merge-tracks-core.workspace = true
+relm4.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
