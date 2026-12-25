@@ -77,7 +77,7 @@ jobs:
         run: cargo test --workspace
 
   complexity:
-    name: Zyklomatische Komplexität (lizard, CCN <= 10)
+    name: Zyklomatische Komplexität (lizard, CCN <= 8)
     runs-on: ubuntu-latest
     steps:
       - name: Repository auschecken
@@ -93,8 +93,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install lizard
 
-      - name: Zyklomatische Komplexität prüfen (CCN <= 10)
-        run: lizard -l rust -C 10 crates/
+      - name: Zyklomatische Komplexität prüfen (CCN <= 8)
+        run: lizard -l rust -C 8 crates/
 
   coverage:
     name: Testabdeckung (merge-tracks-core)

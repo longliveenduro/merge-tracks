@@ -8,6 +8,7 @@ pub mod audio;
 pub mod config;
 pub mod discovery;
 pub mod ffmpeg;
+pub mod llm;
 pub mod model;
 pub mod sanitize;
 pub mod snapper;
@@ -20,7 +21,9 @@ pub use audio::{
     has_audio_encoder, inspect_track, inspect_tracks, parse_ffprobe_json,
     parse_silencedetect_output, probe_audio,
 };
-pub use config::{Config, ConfigError, ConfigOverrides, PromptContext};
+pub use config::{
+    Config, ConfigError, ConfigOverrides, DEFAULT_LLM_MODEL, LlmConfig, LlmOverrides, PromptContext,
+};
 pub use discovery::{
     DiscoveredTrack, DiscoveryError, DiscoveryResult, DiscoveryWarning, discover_cover,
     discover_directory, parse_track_filename,
@@ -30,6 +33,14 @@ pub use ffmpeg::{
     ExportResult, FfmpegCommandSpec, FfmpegError, FilterGraph, ProgressParser,
     build_ffmpeg_command, build_filter_graph, export_merge_plan, export_merge_plan_with_progress,
     parse_progress_output, resolve_plan_output_path,
+};
+pub use llm::{
+    AnalysisRequest, ApiKey, AudioInput, ChapterIdentification, DEFAULT_AUDIO_MIME_TYPE,
+    DEFAULT_GEMINI_API_BASE_URL, DEFAULT_GEMINI_MODEL, GEMINI_API_KEY_ENV, GEMINI_API_VERSION,
+    GeminiAnalyzer, GeminiConfig, LlmAnalyzer, LlmError, MockLlmAnalyzer, RawMergeSuggestion,
+    SuggestedMetadata, chapter_identification_response_schema,
+    format_silence_candidates_for_prompt, format_toc_entries_for_prompt,
+    format_track_list_for_prompt, merge_suggestion_response_schema,
 };
 pub use model::{
     AudioMetadata, BetweenTrackPause, Confidence, EncodingProfile, InternalSplit,
@@ -82,6 +93,10 @@ pub enum CoreError {
     /// Fehler beim Erstellen des `ffmpeg`-Filter-Graphs oder beim Audio-Export.
     #[error(transparent)]
     Ffmpeg(#[from] ffmpeg::FfmpegError),
+
+    /// Fehler bei der multimodalen LLM-Analyse oder der Provider-API.
+    #[error(transparent)]
+    Llm(#[from] llm::LlmError),
 
     /// Fehler beim Parsen, Serialisieren oder Validieren eines `MergePlan`.
     #[error(transparent)]
@@ -169,6 +184,17 @@ mod tests {
         let expected = ffmpeg_err.to_string();
         let core_err = CoreError::from(ffmpeg_err);
         assert!(matches!(core_err, CoreError::Ffmpeg(_)));
+        assert_eq!(core_err.to_string(), expected);
+    }
+
+    #[test]
+    fn llm_error_converts_into_core_error() {
+        let llm_err = LlmError::MissingApiKey {
+            env_var: GEMINI_API_KEY_ENV,
+        };
+        let expected = llm_err.to_string();
+        let core_err = CoreError::from(llm_err);
+        assert!(matches!(core_err, CoreError::Llm(_)));
         assert_eq!(core_err.to_string(), expected);
     }
 

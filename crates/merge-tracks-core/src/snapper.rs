@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, PausePolicy, SilenceConfig};
@@ -176,7 +177,7 @@ impl SnapperConfig {
 }
 
 /// Rohvorschlag eines internen Schnitt- und Pausenpunkts (z. B. vom LLM).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SplitProposal {
     /// Index des Ziel-Tracks.
