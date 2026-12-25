@@ -7,6 +7,7 @@
 pub mod audio;
 pub mod config;
 pub mod discovery;
+pub mod ffmpeg;
 pub mod model;
 pub mod sanitize;
 pub mod snapper;
@@ -22,6 +23,12 @@ pub use config::{Config, ConfigError, ConfigOverrides, PromptContext};
 pub use discovery::{
     DiscoveredTrack, DiscoveryError, DiscoveryResult, DiscoveryWarning, discover_cover,
     discover_directory, parse_track_filename,
+};
+pub use ffmpeg::{
+    DEFAULT_AUDIO_ENCODER, DEFAULT_FILTER_SCRIPT_THRESHOLD_BYTES, ExportOptions, ExportProgress,
+    ExportResult, FfmpegCommandSpec, FfmpegError, FilterGraph, ProgressParser,
+    build_ffmpeg_command, build_filter_graph, export_merge_plan, export_merge_plan_with_progress,
+    parse_progress_output, resolve_plan_output_path,
 };
 pub use model::{
     AudioMetadata, BetweenTrackPause, Confidence, EncodingProfile, InternalSplit,
@@ -60,6 +67,10 @@ pub enum CoreError {
     /// Fehler bei der Track- oder Cover-Erkennung.
     #[error(transparent)]
     Discovery(#[from] discovery::DiscoveryError),
+
+    /// Fehler beim Erstellen des `ffmpeg`-Filter-Graphs oder beim Audio-Export.
+    #[error(transparent)]
+    Ffmpeg(#[from] ffmpeg::FfmpegError),
 
     /// Fehler beim Parsen, Serialisieren oder Validieren eines `MergePlan`.
     #[error(transparent)]
@@ -134,6 +145,15 @@ mod tests {
         let expected = discovery_err.to_string();
         let core_err = CoreError::from(discovery_err);
         assert!(matches!(core_err, CoreError::Discovery(_)));
+        assert_eq!(core_err.to_string(), expected);
+    }
+
+    #[test]
+    fn ffmpeg_error_converts_into_core_error() {
+        let ffmpeg_err = FfmpegError::NoTracks;
+        let expected = ffmpeg_err.to_string();
+        let core_err = CoreError::from(ffmpeg_err);
+        assert!(matches!(core_err, CoreError::Ffmpeg(_)));
         assert_eq!(core_err.to_string(), expected);
     }
 

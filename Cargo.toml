@@ -22,10 +22,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["process"] }
+tokio = { version = "1", features = ["io-util", "macros", "process"] }
 toml = "1"
 # Weitere Stack-Crates aus docs/PLAN.md §2.1 (z. B. reqwest, tracing,
-# async-trait) werden in T6–T8 ergänzt, sobald sie genutzt werden,
+# async-trait) werden in T7–T8 ergänzt, sobald sie genutzt werden,
 # um `cargo::unused_workspace_dependencies`-Warnungen zu vermeiden.
 
 [workspace.lints.rust]
