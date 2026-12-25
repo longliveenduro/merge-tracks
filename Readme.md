@@ -2,7 +2,7 @@
 
 **merge-tracks** ist ein in Rust entwickeltes Werkzeug für **Ubuntu 26.04 LTS (64-bit, Wayland)**, mit dem einzelne Hörbuch-MP3-Dateien (`track{i}.mp3`) automatisiert und kontextsensibel zu einem fertigen Kapitel-Track zusammengeführt werden – inklusive natürlicher Pausen **zwischen und innerhalb** der MP3-Dateien, eingebettetem Cover-Art und vollständigen ID3v2.3-Metadaten.
 
-> **Projektstatus:** Milestones **M1** (T1–T3: [Issue #3](https://github.com/longliveenduro/merge-tracks/issues/3), [Issue #4](https://github.com/longliveenduro/merge-tracks/issues/4), [Issue #5](https://github.com/longliveenduro/merge-tracks/issues/5)), **M2** (T4–T6: [Issue #6](https://github.com/longliveenduro/merge-tracks/issues/6), [Issue #7](https://github.com/longliveenduro/merge-tracks/issues/7), [Issue #8](https://github.com/longliveenduro/merge-tracks/issues/8)), **M3** (T7–T8: [Issue #9](https://github.com/longliveenduro/merge-tracks/issues/9), [Issue #10](https://github.com/longliveenduro/merge-tracks/issues/10)) und **M4** (T9–T10: [Issue #11](https://github.com/longliveenduro/merge-tracks/issues/11), [Issue #12](https://github.com/longliveenduro/merge-tracks/issues/12) – End-to-End-Pipeline, `--dry-run`, `--auto`, interaktiver Review- & Editier-Modus, Plan-Import/Export) sind abgeschlossen. Als Nächstes folgt Milestone **M5** mit dem nativen Wayland-GUI-Grundgerüst ([Issue #13](https://github.com/longliveenduro/merge-tracks/issues/13) / T11).
+> **Projektstatus:** Milestones **M1** (T1–T3: [Issue #3](https://github.com/longliveenduro/merge-tracks/issues/3), [Issue #4](https://github.com/longliveenduro/merge-tracks/issues/4), [Issue #5](https://github.com/longliveenduro/merge-tracks/issues/5)), **M2** (T4–T6: [Issue #6](https://github.com/longliveenduro/merge-tracks/issues/6), [Issue #7](https://github.com/longliveenduro/merge-tracks/issues/7), [Issue #8](https://github.com/longliveenduro/merge-tracks/issues/8)), **M3** (T7–T8: [Issue #9](https://github.com/longliveenduro/merge-tracks/issues/9), [Issue #10](https://github.com/longliveenduro/merge-tracks/issues/10)) und **M4** (T9–T10: [Issue #11](https://github.com/longliveenduro/merge-tracks/issues/11), [Issue #12](https://github.com/longliveenduro/merge-tracks/issues/12) – End-to-End-Pipeline, `--dry-run`, `--auto`, interaktiver Review- & Editier-Modus, Plan-Import/Export) sind abgeschlossen. In Milestone **M5** ist das native Wayland-GUI-Grundgerüst mit GTK4, Libadwaita und Relm4 ([Issue #13](https://github.com/longliveenduro/merge-tracks/issues/13) / T11) umgesetzt. Als Nächstes folgt der GUI-Review-Editor ([Issue #14](https://github.com/longliveenduro/merge-tracks/issues/14) / T12).
 
 ## Kernfunktionen (geplant)
 
@@ -22,11 +22,29 @@ Basis (Core & CLI):
 - `ffmpeg` und `ffprobe` mit `libmp3lame`-Unterstützung (Ubuntu 26.04 liefert FFmpeg `8.0.1`)
 - API-Schlüssel für die Google Gemini API (`GEMINI_API_KEY`)
 
-Zusätzlich für den späteren Bau der nativen Wayland-GUI (ab Milestone M5):
+Zusätzlich für den Bau der nativen Wayland-GUI (`merge-tracks-gui`):
 
 - `libgtk-4-dev`
 - `libadwaita-1-dev`
 - `pkg-config`
+
+```bash
+sudo apt-get update && sudo apt-get install -y ffmpeg libgtk-4-dev libadwaita-1-dev pkg-config
+```
+
+## GUI-Nutzung (Ubuntu 26.04 Wayland)
+
+```bash
+# Start mit API-Key aus der Umgebung
+GEMINI_API_KEY=... cargo run -p merge-tracks-gui
+
+# Start ohne Umgebungsvariable (API-Key kann optional pro Sitzung im RAM eingegeben werden)
+cargo run -p merge-tracks-gui
+```
+
+- **Drag & Drop:** Audio-Ordner, `track{i}.mp3`-Dateien (aus demselben Ordner), Cover-Bilder (`.png`/`.jpg`/`.jpeg`) und Transcript-Dateien (`.txt`/`.md`) direkt auf das Fenster ziehen.
+- **Native Portal-Dialoge:** Ordner-, Transcript-, Cover-, Ausgabedatei- und Plan-Speichern-Dialoge laufen nativ über `xdg-desktop-portal` (`gtk::FileDialog`).
+- **Zweistufiger Workflow:** „Analysieren“ erstellt den `MergePlan` asynchron mit Live-Fortschritt, Abbrechen-Option und schreibgeschützter Detail-/FFmpeg-Vorschau; „Exportieren“ startet danach den `ffmpeg`-Export (mit Bestätigungsdialog bei `Confidence::Low`-Splits).
 
 ## CLI-Nutzung (MVP)
 
@@ -60,12 +78,17 @@ cargo run -p merge-tracks-cli -- --from-plan ./plan.json --review --output ./aus
 Alle Checks aus `.github/workflows/ci.yml` lassen sich lokal ausführen:
 
 ```bash
-cargo build --workspace
+# Vollständiger Workspace (inkl. installierter GTK4-/Libadwaita-Dev-Pakete)
+cargo build --workspace --all-targets
 cargo test --workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings -D clippy::cognitive_complexity
 lizard -l rust -C 8 crates/
 cargo llvm-cov --package merge-tracks-core
+
+# Headless-Prüfung nur für Core & CLI (ohne libgtk-4-dev / libadwaita-1-dev)
+cargo clippy --workspace --exclude merge-tracks-gui --all-targets -- -D warnings -D clippy::cognitive_complexity
+cargo test --workspace --exclude merge-tracks-gui
 ```
 
-*(Hinweis: `crates/merge-tracks-gui` ist im Basis-Build ein Minimal-Stub ohne `libgtk-4-dev`-Abhängigkeit; die native GTK4/Libadwaita/Relm4-Oberfläche folgt ab Milestone **M5** / Issue #13.)*
+*(Hinweis: In `.github/workflows/ci.yml` prüfen die Headless-Jobs `clippy` und `test` Core & CLI per `--exclude merge-tracks-gui`, während der eigene Job `gui` `libgtk-4-dev` und `libadwaita-1-dev` installiert und `merge-tracks-gui` vollständig lintet, baut und headless testet.)*
