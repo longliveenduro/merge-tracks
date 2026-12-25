@@ -55,8 +55,11 @@ const USER_AGENT: &str = concat!("merge-tracks/", env!("CARGO_PKG_VERSION"));
 const STEP_A_SYSTEM_INSTRUCTION: &str = "\
 Du analysierst den ersten Audio-Track eines Hörbuch-Kapitels zusammen mit einem \
 kompakten Inhaltsverzeichnis. Bestimme Buchtitel, Kapitelnummer (falls vorhanden), \
-Kapiteltitel, einen passenden Ausgabedateinamen ohne Dateiendung und den nullbasierten \
+Kapiteltitel, einen passenden Ausgabedateinamen ohne Dateiendung (`output_basename`) \
+im Format '<Buchtitel> - <Kapiteltitel>' (Leerzeichen, normaler ASCII-Bindestrich '-', \
+Original-Groß-/Kleinschreibung, kein snake_case) und den nullbasierten \
 `matched_toc_index` aus dem Inhaltsverzeichnis (oder null, falls kein Eintrag passt). \
+Wenn im Prompt ein 'Buchtitel laut Transcript' angegeben ist, übernimm dessen Schreibweise exakt. \
 Antworte ausschließlich im geforderten JSON-Schema.";
 
 const STEP_B_SYSTEM_INSTRUCTION: &str = "\
@@ -64,6 +67,9 @@ Du analysierst alle Audio-Tracks eines Hörbuch-Kapitels zusammen mit dem Transc
 den Pausen-Richtlinien. Bestimme die korrekte Track-Reihenfolge (`track_order`), sinnvolle \
 Pausen zwischen Tracks (`between_track_pauses`), natürliche interne Schnitt- und Pausenpunkte \
 (`internal_splits`) mit Zeitstempel in Sekunden sowie ID3-Metadaten (`metadata`). \
+Übernimm bei Buchtitel und Kapiteltitel die exakte Schreibweise aus dem Transcript, sofern vorhanden. \
+Formatiere `metadata.output_filename` im Format '<Buchtitel> - <Kapiteltitel>.mp3' mit normalem \
+ASCII-Bindestrich '-', Leerzeichen und Original-Groß-/Kleinschreibung (kein snake_case). \
 Antworte ausschließlich im geforderten JSON-Schema.";
 
 /// Laufzeitkonfiguration für [`GeminiAnalyzer`].
@@ -992,6 +998,24 @@ fn compute_exponential_backoff(initial: Duration, max: Duration, attempt: u32) -
     initial.saturating_mul(factor).min(max)
 }
 
+fn unique_toc_book_titles(toc: &[ChapterEntry]) -> Vec<&str> {
+    let mut titles = Vec::new();
+    for entry in toc {
+        let Some(title) = entry
+            .book_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        if !titles.contains(&title) {
+            titles.push(title);
+        }
+    }
+    titles
+}
+
 fn build_step_a_prompt(first_track: &AudioInput, toc: &[ChapterEntry]) -> String {
     let mut prompt = String::new();
     let _ = writeln!(
@@ -1000,6 +1024,14 @@ fn build_step_a_prompt(first_track: &AudioInput, toc: &[ChapterEntry]) -> String
         first_track.track_index,
         upload_display_name(first_track)
     );
+    let book_titles = unique_toc_book_titles(toc);
+    if !book_titles.is_empty() {
+        let _ = writeln!(
+            prompt,
+            "\nBuchtitel laut Transcript (Schreibweise exakt beibehalten): {}",
+            book_titles.join(" | ")
+        );
+    }
     prompt.push_str("\nInhaltsverzeichnis:\n");
     if toc.is_empty() {
         prompt.push_str("(leer – setze matched_toc_index auf null)");
@@ -1143,10 +1175,10 @@ pub fn chapter_identification_response_schema() -> Value {
     json!({
         "type": "OBJECT",
         "properties": {
-            "book_title": { "type": "STRING", "description": "Name des Buches." },
+            "book_title": { "type": "STRING", "description": "Name des Buches (exakte Schreibweise aus dem Transcript, sofern angegeben)." },
             "chapter_number": { "type": "INTEGER", "nullable": true, "description": "Kapitelnummer, falls erkennbar." },
             "chapter_title": { "type": "STRING", "description": "Name bzw. Überschrift des Kapitels." },
-            "output_basename": { "type": "STRING", "description": "Zieldateiname ohne .mp3-Endung." },
+            "output_basename": { "type": "STRING", "description": "Zieldateiname ohne .mp3-Endung im Format '<Buchtitel> - <Kapiteltitel>' mit Leerzeichen und ASCII-Bindestrich '-' (kein snake_case)." },
             "matched_toc_index": { "type": "INTEGER", "nullable": true, "description": "Nullbasierter Index im Inhaltsverzeichnis." },
             "reasoning": { "type": "STRING", "description": "Kurze Begründung der Zuordnung." }
         },
@@ -1228,7 +1260,10 @@ fn suggested_metadata_schema() -> Value {
             "album_artist": { "type": "STRING" },
             "description": { "type": "STRING" },
             "track_number": { "type": "INTEGER", "nullable": true },
-            "output_filename": { "type": "STRING" }
+            "output_filename": {
+                "type": "STRING",
+                "description": "Zieldateiname im Format '<Buchtitel> - <Kapiteltitel>.mp3' mit Leerzeichen und ASCII-Bindestrich '-' (kein snake_case)."
+            }
         },
         "required": ["title", "album", "artist", "album_artist", "description", "output_filename"]
     })
@@ -1330,5 +1365,75 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+    }
+
+    fn toc_entry_with_book(toc_index: usize, book_title: Option<&str>) -> ChapterEntry {
+        ChapterEntry {
+            toc_index,
+            kind: crate::transcript::ChapterKind::Chapter(toc_index as u32 + 1),
+            chapter_number: Some(toc_index as u32 + 1),
+            heading: format!("Kapitel {}", toc_index + 1),
+            canonical_title: format!("Kapitel {}", toc_index + 1),
+            subtitle: None,
+            annotation: None,
+            book_title: book_title.map(str::to_owned),
+            track_number: toc_index as u32 + 1,
+            has_bonus_section: false,
+            bonus_heading: None,
+            alternative_count: 0,
+        }
+    }
+
+    #[test]
+    fn step_a_prompt_includes_deduplicated_transcript_book_title() {
+        let track = AudioInput::from_path(1, "track1.mp3");
+
+        let single = vec![
+            toc_entry_with_book(0, Some("Der Antichrist - Fluch auf das Christenthum")),
+            toc_entry_with_book(1, Some("  Der Antichrist - Fluch auf das Christenthum  ")),
+        ];
+        let single_prompt = build_step_a_prompt(&track, &single);
+        assert_eq!(
+            single_prompt
+                .matches("Buchtitel laut Transcript (Schreibweise exakt beibehalten): Der Antichrist - Fluch auf das Christenthum")
+                .count(),
+            1
+        );
+        assert!(!single_prompt.contains(" | "));
+
+        let multi = vec![
+            toc_entry_with_book(0, Some("Buch A")),
+            toc_entry_with_book(1, Some("Buch B")),
+            toc_entry_with_book(2, Some("Buch A")),
+        ];
+        let multi_prompt = build_step_a_prompt(&track, &multi);
+        assert!(multi_prompt.contains(
+            "Buchtitel laut Transcript (Schreibweise exakt beibehalten): Buch A | Buch B"
+        ));
+
+        let empty_titles = vec![
+            toc_entry_with_book(0, None),
+            toc_entry_with_book(1, Some("   ")),
+        ];
+        let empty_prompt = build_step_a_prompt(&track, &empty_titles);
+        assert!(!empty_prompt.contains("Buchtitel laut Transcript"));
+    }
+
+    #[test]
+    fn response_schemas_describe_expected_filename_format() {
+        let step_a = chapter_identification_response_schema();
+        let step_a_desc = step_a["properties"]["output_basename"]["description"]
+            .as_str()
+            .expect("output_basename description");
+        assert!(step_a_desc.contains("<Buchtitel> - <Kapiteltitel>"));
+        assert!(step_a_desc.contains("snake_case"));
+
+        let step_b = merge_suggestion_response_schema();
+        let step_b_desc =
+            step_b["properties"]["metadata"]["properties"]["output_filename"]["description"]
+                .as_str()
+                .expect("output_filename description");
+        assert!(step_b_desc.contains("<Buchtitel> - <Kapiteltitel>.mp3"));
+        assert!(step_b_desc.contains("snake_case"));
     }
 }

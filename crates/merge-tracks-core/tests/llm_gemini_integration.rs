@@ -274,6 +274,11 @@ async fn step_a_uploads_polls_active_parses_schema_and_deletes_file() {
         gen_json["contents"][0]["parts"][0]["fileData"]["fileUri"],
         uri
     );
+    let step_a_prompt = gen_json["contents"][0]["parts"][1]["text"]
+        .as_str()
+        .expect("step a prompt text");
+    assert!(step_a_prompt.contains("Buchtitel laut Transcript"));
+    assert!(step_a_prompt.contains("Der Antichrist"));
 }
 
 fn sample_track_info(

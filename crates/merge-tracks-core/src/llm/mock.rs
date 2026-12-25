@@ -217,7 +217,7 @@ fn default_metadata_for_request(request: &AnalysisRequest) -> SuggestedMetadata 
     let Some(chapter) = &request.chapter else {
         return SuggestedMetadata {
             title: "Kapitel 1".to_owned(),
-            output_filename: "kapitel-1.mp3".to_owned(),
+            output_filename: "Kapitel 1.mp3".to_owned(),
             ..SuggestedMetadata::default()
         };
     };

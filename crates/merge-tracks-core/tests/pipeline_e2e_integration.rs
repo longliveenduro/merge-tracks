@@ -447,3 +447,62 @@ async fn low_confidence_blocks_auto_but_succeeds_when_allowed_and_audio_only_war
     .expect("explicitly allowed low confidence export should succeed");
     assert!(outcome.output_path.is_file());
 }
+
+#[tokio::test]
+async fn issue_27_deterministic_filename_overrides_llm_snake_case_and_passes_transcript_title() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    generate_track2_mono(&dir.path().join("track1.mp3")).await;
+    let transcript_path = dir.path().join("antichrist59.txt");
+    fs::write(
+        &transcript_path,
+        "Vorwort\nEinleitung.\n\nDer Antichrist - Fluch auf das Christenthum\nKapitel 59\nHaupttext.\n",
+    )
+    .expect("write transcript");
+
+    let mock = MockLlmAnalyzer::new(
+        ChapterIdentification {
+            book_title: "Der Antichrist - Fluch auf das Christentum".to_owned(),
+            chapter_number: Some(59),
+            chapter_title: "Kapitel 59".to_owned(),
+            output_basename: "der_antichrist_kapitel_59".to_owned(),
+            matched_toc_index: Some(1),
+            reasoning: "Kapitelansage".to_owned(),
+        },
+        RawMergeSuggestion {
+            track_order: vec![1],
+            between_track_pauses: Vec::new(),
+            internal_splits: Vec::new(),
+            metadata: SuggestedMetadata {
+                title: "Kapitel 59".to_owned(),
+                album: "Der Antichrist – Fluch auf das Christentum".to_owned(),
+                artist: "Friedrich Nietzsche".to_owned(),
+                album_artist: "Friedrich Nietzsche".to_owned(),
+                description: "Beschreibung".to_owned(),
+                track_number: Some(59),
+                output_filename: "der_antichrist_kapitel_59.mp3".to_owned(),
+            },
+            notes: Vec::new(),
+        },
+    );
+
+    let mut request = AnalyzeRequest::new(dir.path());
+    request.transcript = Some(TranscriptInput::LocalFile(transcript_path));
+    request.user_config_source = UserConfigSource::Disabled;
+
+    let outcome = analyze_and_build_plan(&request, &mock, |_| {})
+        .await
+        .expect("analysis should succeed");
+
+    let expected = "Der Antichrist - Fluch auf das Christenthum - Kapitel 59.mp3";
+    assert_eq!(outcome.plan.metadata.output_filename, expected);
+    assert_eq!(outcome.output_path, dir.path().join(expected));
+    assert_eq!(
+        outcome.plan.metadata.album,
+        "Der Antichrist – Fluch auf das Christentum"
+    );
+    assert!(
+        mock.analyze_calls()[0]
+            .rendered_prompt
+            .contains("Der Antichrist - Fluch auf das Christenthum")
+    );
+}
