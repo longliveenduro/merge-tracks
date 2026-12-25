@@ -1,0 +1,20 @@
+[package]
+name = "merge-tracks-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "merge-tracks"
+path = "src/main.rs"
+
+[dependencies]
+merge-tracks-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

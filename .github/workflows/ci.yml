@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Formatierung (rustfmt)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v7
+
+      - name: Rust-Toolchain einrichten
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Formatierung prüfen
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: Linting & Kognitive Komplexität (clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v7
+
+      - name: Rust-Toolchain einrichten
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust-Cache laden
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy ausführen
+        run: cargo clippy --workspace --all-targets -- -D warnings -D clippy::cognitive_complexity
+
+  test:
+    name: Build & Tests (inkl. FFmpeg)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v7
+
+      - name: Rust-Toolchain einrichten
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust-Cache laden
+        uses: Swatinem/rust-cache@v2
+
+      - name: FFmpeg installieren
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+          ffprobe -version
+
+      - name: Workspace bauen
+        run: cargo build --workspace --all-targets
+
+      - name: Tests ausführen
+        run: cargo test --workspace
+
+  complexity:
+    name: Zyklomatische Komplexität (lizard, CCN <= 10)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v7
+
+      - name: Python einrichten
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Lizard installieren
+        run: |
+          python -m pip install --upgrade pip
+          pip install lizard
+
+      - name: Zyklomatische Komplexität prüfen (CCN <= 10)
+        run: lizard -l rust -C 10 crates/
+
+  coverage:
+    name: Testabdeckung (merge-tracks-core)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v7
+
+      - name: Rust-Toolchain einrichten
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Rust-Cache laden
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo-llvm-cov installieren
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: FFmpeg installieren
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Coverage für merge-tracks-core erzeugen
+        run: |
+          cargo llvm-cov --package merge-tracks-core --no-report
+          cargo llvm-cov report --summary-only
+          cargo llvm-cov report --lcov --output-path lcov.info
+
+      - name: LCOV-Bericht als Artefakt hochladen
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-merge-tracks-core
+          path: lcov.info
+          retention-days: 14
