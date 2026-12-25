@@ -1,6 +1,7 @@
 //! Kommandozeilen-Einstiegspunkt für `merge-tracks`.
 
 mod args;
+mod keyring_cmd;
 mod logging;
 mod output;
 mod review;
@@ -13,13 +14,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::Parser;
 use merge_tracks_core::{
-    AnalyzeRequest, Config, ConfigOverrides, ExportOptions, FfmpegCommandSpec, GeminiAnalyzer,
-    LlmAnalyzer, LlmOverrides, MergePlan, PipelineWarning, RunExportRequest, SplitValidationMode,
-    TranscriptInput, UserConfigSource, analyze_with_config, export_validated_plan, load_merge_plan,
-    load_pipeline_config, prepare_plan_export, save_merge_plan,
+    AnalyzeRequest, ApiKeyStore, Config, ConfigOverrides, ExportOptions, FfmpegCommandSpec,
+    GeminiAnalyzer, GeminiConfig, LlmAnalyzer, LlmOverrides, MergePlan, PipelineWarning,
+    RunExportRequest, SplitValidationMode, SystemKeyring, TranscriptInput, UserConfigSource,
+    analyze_with_config, export_validated_plan, load_merge_plan, load_pipeline_config,
+    prepare_plan_export, read_env_api_key, resolve_gemini_api_key, save_merge_plan,
 };
+use tracing::debug;
 
-use args::Cli;
+use args::{Cli, CliCommand};
+use keyring_cmd::{ApiKeyCommandIo, SecretPrompt, TerminalSecretPrompt, run_api_key_command};
 use output::{ProgressPrinter, SummaryContext, format_plan_summary};
 use review::{
     EditorRunner, ReviewDecision, ReviewSessionInput, SystemEditorRunner, ValidatedPlanState,
@@ -41,6 +45,10 @@ pub struct CliIo<'a, R, W1, W2> {
     pub stdout_is_tty: bool,
     /// Austauschbarer Editor-Runner für den `[e]`-Menüpunkt im Review.
     pub editor: &'a mut dyn EditorRunner,
+    /// Austauschbarer API-Key-Store (produktiv: System-Keyring via `oo7`).
+    pub api_key_store: &'a dyn ApiKeyStore,
+    /// Austauschbare verdeckte Passworteingabe für `api-key set`.
+    pub secret_prompt: &'a mut dyn SecretPrompt,
 }
 
 impl<R, W1, W2> fmt::Debug for CliIo<'_, R, W1, W2> {
@@ -49,6 +57,8 @@ impl<R, W1, W2> fmt::Debug for CliIo<'_, R, W1, W2> {
             .field("stdin_is_tty", &self.stdin_is_tty)
             .field("stdout_is_tty", &self.stdout_is_tty)
             .field("editor", &self.editor)
+            .field("api_key_store", &self.api_key_store)
+            .field("secret_prompt", &self.secret_prompt)
             .finish_non_exhaustive()
     }
 }
@@ -74,6 +84,8 @@ async fn main() -> Result<()> {
     let mut stdout_lock = stdout.lock();
     let mut stderr = io::stderr();
     let mut editor = SystemEditorRunner;
+    let api_key_store = SystemKeyring::new();
+    let mut secret_prompt = TerminalSecretPrompt;
     let mut cli_io = CliIo {
         reader: &mut reader,
         stdout: &mut stdout_lock,
@@ -81,6 +93,8 @@ async fn main() -> Result<()> {
         stdin_is_tty,
         stdout_is_tty,
         editor: &mut editor,
+        api_key_store: &api_key_store,
+        secret_prompt: &mut secret_prompt,
     };
     run_cli_with_io(&cli, None, UserConfigSource::SystemDefault, &mut cli_io).await
 }
@@ -97,6 +111,17 @@ where
     W1: Write,
     W2: Write,
 {
+    if let Some(CliCommand::ApiKey { action }) = &cli.command {
+        let env_key = read_env_api_key();
+        let mut cmd_io = ApiKeyCommandIo {
+            reader: io.reader,
+            stdout: io.stdout,
+            stdin_is_tty: io.stdin_is_tty,
+            secret_prompt: io.secret_prompt,
+        };
+        return run_api_key_command(action, io.api_key_store, env_key.as_deref(), &mut cmd_io)
+            .await;
+    }
     let export_options = ExportOptions::default().with_overwrite(cli.overwrite);
     if let Some(plan_path) = &cli.from_plan {
         return run_from_plan(cli, plan_path, user_config, export_options, io).await;
@@ -227,7 +252,13 @@ where
         .context("Argument --dir ist im Analyse-Modus erforderlich")?;
     let overrides = build_config_overrides(ctx.cli)?;
     let config = load_pipeline_config(Some(&audio_dir), &ctx.user_config, overrides.clone())?;
-    let owned_gemini = init_gemini_if_needed(ctx.injected_analyzer, &config)?;
+    let owned_gemini = init_gemini_if_needed(
+        ctx.injected_analyzer,
+        &config,
+        read_env_api_key().as_deref(),
+        io.api_key_store,
+    )
+    .await?;
     let active_analyzer = select_analyzer(ctx.injected_analyzer, owned_gemini.as_ref());
 
     let request = build_analyze_request(
@@ -241,14 +272,21 @@ where
     dispatch_analysis_mode(ctx.cli, &audio_dir, outcome, ctx.export_options, io).await
 }
 
-fn init_gemini_if_needed(
+async fn init_gemini_if_needed(
     injected_analyzer: Option<&dyn LlmAnalyzer>,
     config: &Config,
+    env_key: Option<&str>,
+    api_key_store: &dyn ApiKeyStore,
 ) -> Result<Option<GeminiAnalyzer>> {
     if injected_analyzer.is_some() {
         return Ok(None);
     }
-    Ok(Some(GeminiAnalyzer::from_app_config(config)?))
+    let resolved = resolve_gemini_api_key(env_key, None, api_key_store).await?;
+    debug!(source = ?resolved.source, "Gemini-API-Key aufgelöst");
+    Ok(Some(GeminiAnalyzer::new(
+        resolved.api_key,
+        GeminiConfig::from_config(config),
+    )?))
 }
 
 fn select_analyzer<'a>(
@@ -546,10 +584,23 @@ fn resolve_plan_default_dir(cli_dir: Option<&Path>, plan_path: &Path) -> PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
-    use merge_tracks_core::{MockLlmAnalyzer, RawMergeSuggestion, SuggestedMetadata};
+    use merge_tracks_core::{
+        ApiKey, InMemoryApiKeyStore, MockLlmAnalyzer, RawMergeSuggestion, SuggestedMetadata,
+    };
     use std::io::Cursor;
     use std::process::Stdio;
     use tokio::process::Command;
+
+    #[derive(Debug)]
+    struct MockPrompt {
+        secret: String,
+    }
+
+    impl SecretPrompt for MockPrompt {
+        fn prompt_secret(&mut self, _prompt: &str) -> Result<String> {
+            Ok(self.secret.clone())
+        }
+    }
 
     #[derive(Debug)]
     struct MockEditor {
@@ -624,6 +675,10 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut editor = MockEditor { new_title: None };
+        let store = InMemoryApiKeyStore::empty();
+        let mut prompt = MockPrompt {
+            secret: String::new(),
+        };
         let mut cli_io = CliIo {
             reader: &mut reader,
             stdout: &mut stdout,
@@ -631,6 +686,8 @@ mod tests {
             stdin_is_tty: false,
             stdout_is_tty: false,
             editor: &mut editor,
+            api_key_store: &store,
+            secret_prompt: &mut prompt,
         };
         run_cli_with_io(
             &dry_cli,
@@ -664,6 +721,8 @@ mod tests {
             stdin_is_tty: false,
             stdout_is_tty: false,
             editor: &mut editor,
+            api_key_store: &store,
+            secret_prompt: &mut prompt,
         };
         let err = run_cli_with_io(
             &review_cli,
@@ -700,6 +759,10 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut editor = MockEditor { new_title: None };
+        let store = InMemoryApiKeyStore::empty();
+        let mut prompt = MockPrompt {
+            secret: String::new(),
+        };
         let mut cli_io = CliIo {
             reader: &mut reader,
             stdout: &mut stdout,
@@ -707,6 +770,8 @@ mod tests {
             stdin_is_tty: true,
             stdout_is_tty: false,
             editor: &mut editor,
+            api_key_store: &store,
+            secret_prompt: &mut prompt,
         };
         run_cli_with_io(&cli, Some(&mock), UserConfigSource::Disabled, &mut cli_io)
             .await
@@ -733,6 +798,8 @@ mod tests {
             stdin_is_tty: true,
             stdout_is_tty: false,
             editor: &mut editor,
+            api_key_store: &store,
+            secret_prompt: &mut prompt,
         };
         run_cli_with_io(
             &cancel_cli,
@@ -755,6 +822,10 @@ mod tests {
         let mut reader = Cursor::new(input_bytes);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
+        let store = InMemoryApiKeyStore::empty();
+        let mut prompt = MockPrompt {
+            secret: String::new(),
+        };
         let mut cli_io = CliIo {
             reader: &mut reader,
             stdout: &mut stdout,
@@ -762,6 +833,8 @@ mod tests {
             stdin_is_tty,
             stdout_is_tty: false,
             editor,
+            api_key_store: &store,
+            secret_prompt: &mut prompt,
         };
         run_cli_with_io(cli, analyzer, UserConfigSource::Disabled, &mut cli_io).await?;
         Ok((
@@ -852,6 +925,10 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut editor = MockEditor { new_title: None };
+        let store = InMemoryApiKeyStore::empty();
+        let mut prompt = MockPrompt {
+            secret: String::new(),
+        };
         let mut cli_io = CliIo {
             reader: &mut reader,
             stdout: &mut stdout,
@@ -859,6 +936,8 @@ mod tests {
             stdin_is_tty: false,
             stdout_is_tty: false,
             editor: &mut editor,
+            api_key_store: &store,
+            secret_prompt: &mut prompt,
         };
         let err = run_cli_with_io(&cli, Some(&mock), UserConfigSource::Disabled, &mut cli_io)
             .await
@@ -900,6 +979,10 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut editor = MockEditor { new_title: None };
+        let store = InMemoryApiKeyStore::empty();
+        let mut prompt = MockPrompt {
+            secret: String::new(),
+        };
         let mut cli_io = CliIo {
             reader: &mut reader,
             stdout: &mut stdout,
@@ -907,6 +990,8 @@ mod tests {
             stdin_is_tty: false,
             stdout_is_tty: false,
             editor: &mut editor,
+            api_key_store: &store,
+            secret_prompt: &mut prompt,
         };
         run_cli_with_io(&cli, Some(&mock), UserConfigSource::Disabled, &mut cli_io)
             .await
@@ -919,5 +1004,62 @@ mod tests {
         assert!(calls[0].rendered_prompt.starts_with("Custom Prompt"));
         let stdout_text = String::from_utf8(stdout).expect("utf-8");
         assert!(stdout_text.contains("Export erfolgreich abgeschlossen"));
+    }
+
+    #[tokio::test]
+    async fn api_key_subcommand_routes_and_gemini_init_uses_keyring_fallback() {
+        let store = InMemoryApiKeyStore::empty();
+        let mut editor = MockEditor { new_title: None };
+        let mut prompt = MockPrompt {
+            secret: "gm-routed-secret".to_owned(),
+        };
+        let mut reader = Cursor::new(b"");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let set_cli = Cli::parse_from(["merge-tracks", "api-key", "set"]);
+        let mut cli_io = CliIo {
+            reader: &mut reader,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stdin_is_tty: true,
+            stdout_is_tty: false,
+            editor: &mut editor,
+            api_key_store: &store,
+            secret_prompt: &mut prompt,
+        };
+        run_cli_with_io(&set_cli, None, UserConfigSource::Disabled, &mut cli_io)
+            .await
+            .expect("api-key set routed");
+        assert!(store.has_key_cached());
+        assert!(
+            !String::from_utf8(stdout)
+                .expect("utf-8")
+                .contains("gm-routed-secret")
+        );
+
+        let cfg = Config::default();
+        let analyzer = init_gemini_if_needed(None, &cfg, None, &store)
+            .await
+            .expect("init gemini from keyring");
+        assert!(analyzer.is_some());
+        assert!(
+            !format!("{analyzer:?}").contains("gm-routed-secret"),
+            "Debug darf keinen API-Key enthalten"
+        );
+
+        let empty_store = InMemoryApiKeyStore::empty();
+        let err = init_gemini_if_needed(None, &cfg, None, &empty_store)
+            .await
+            .expect_err("missing key without env and keyring");
+        assert!(err.to_string().contains("GEMINI_API_KEY"));
+
+        // Keyring direkt auf vorbefüllten Key prüfen
+        let prefilled = InMemoryApiKeyStore::with_key(ApiKey::new("gm-prefilled").expect("key"));
+        assert!(
+            init_gemini_if_needed(None, &cfg, None, &prefilled)
+                .await
+                .expect("prefilled works")
+                .is_some()
+        );
     }
 }

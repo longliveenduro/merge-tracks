@@ -16,10 +16,12 @@ use merge_tracks_core::config::{
 use merge_tracks_core::{
     AnalysisOutcome, AnalyzeRequest, ApiKey, AudioMetadata, BetweenTrackPause, Confidence, Config,
     ConfigOverrides, DiscoveryWarning, ExportProgress, GEMINI_API_KEY_ENV, InternalSplit,
-    LlmOverrides, PipelineError, PipelineEvent, PipelineStage, PipelineWarning, TrackInfo,
-    TranscriptInput, UserConfigSource, discover_directory, is_google_doc_url, load_pipeline_config,
-    parse_track_filename,
+    KeyringAvailability, LlmOverrides, PipelineError, PipelineEvent, PipelineStage,
+    PipelineWarning, TrackInfo, TranscriptInput, UserConfigSource, discover_directory,
+    is_google_doc_url, load_pipeline_config, parse_track_filename,
 };
+
+pub use merge_tracks_core::read_env_api_key;
 
 const REDACTED_MARKER: &str = "[REDACTED]";
 const COVER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg"];
@@ -32,7 +34,13 @@ pub enum ApiKeyStatus {
     FromEnvironment,
     /// Schlüssel wurde manuell für die laufende Sitzung eingegeben (nur RAM).
     FromSessionInput,
-    /// Weder Umgebungsvariable noch Sitzungseingabe sind gesetzt.
+    /// Schlüssel ist im System-Keyring gespeichert.
+    FromKeyring,
+    /// System-Keyring ist gesperrt und wird erst beim Analysestart entsperrt.
+    KeyringLocked,
+    /// System-Keyring wird beim Start noch asynchron geprüft.
+    CheckingKeyring,
+    /// Keine Quelle liefert aktuell einen API-Key.
     Missing,
 }
 
@@ -43,43 +51,98 @@ impl ApiKeyStatus {
         match self {
             Self::FromEnvironment => "API-Key über GEMINI_API_KEY erkannt",
             Self::FromSessionInput => "Sitzungs-API-Key aktiv (nur im RAM, nicht gespeichert)",
-            Self::Missing => "Kein API-Key gefunden (GEMINI_API_KEY oder Sitzungsfeld)",
+            Self::FromKeyring => "API-Key im System-Keyring gespeichert",
+            Self::KeyringLocked => "System-Keyring gesperrt (wird bei Bedarf entsperrt)",
+            Self::CheckingKeyring => "Prüfe System-Keyring…",
+            Self::Missing => "Kein API-Key gefunden (GEMINI_API_KEY, Sitzungsfeld oder Keyring)",
         }
     }
 }
 
-/// Bestimmt den API-Key-Status aus optionaler Umgebungsvariable und Sitzungsfeld.
+/// Beschreibt, wie der Worker beim Start einer Analyse den API-Key bezieht.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AnalysisApiKeyInput {
+    /// Direkt aufgelöster Schlüssel (aus `GEMINI_API_KEY` oder Sitzungsfeld).
+    Direct(ApiKey),
+    /// Schlüssel asynchron im Worker aus dem System-Keyring laden (ggf. entsperren).
+    FromKeyring,
+}
+
+impl fmt::Debug for AnalysisApiKeyInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct(key) => f.debug_tuple("Direct").field(key).finish(),
+            Self::FromKeyring => f.write_str("FromKeyring"),
+        }
+    }
+}
+
+/// Bestimmt den API-Key-Status mit Priorität `GEMINI_API_KEY` > Sitzungsfeld > System-Keyring.
 #[must_use]
-pub fn resolve_api_key_status(env_key: Option<&str>, session_key: &str) -> ApiKeyStatus {
+pub fn resolve_api_key_status(
+    env_key: Option<&str>,
+    session_key: &str,
+    keyring: Option<&KeyringAvailability>,
+) -> ApiKeyStatus {
     if has_non_empty(env_key) {
         return ApiKeyStatus::FromEnvironment;
     }
     if !session_key.trim().is_empty() {
         return ApiKeyStatus::FromSessionInput;
     }
-    ApiKeyStatus::Missing
+    match keyring {
+        Some(KeyringAvailability::Stored) => ApiKeyStatus::FromKeyring,
+        Some(KeyringAvailability::Locked) => ApiKeyStatus::KeyringLocked,
+        None => ApiKeyStatus::CheckingKeyring,
+        Some(KeyringAvailability::Empty | KeyringAvailability::Unavailable(_)) => {
+            ApiKeyStatus::Missing
+        }
+    }
 }
 
-/// Löst den effektiven [`ApiKey`] mit Priorität `GEMINI_API_KEY` > Sitzungseingabe auf.
-pub fn resolve_effective_api_key(
+/// Formatiert den Untertitel der Statuszeile inkl. Hinweis auf Keyring-Zustand.
+#[must_use]
+pub fn format_api_key_status_subtitle(
+    status: ApiKeyStatus,
+    keyring: Option<&KeyringAvailability>,
+) -> String {
+    match (status, keyring) {
+        (ApiKeyStatus::FromEnvironment, Some(KeyringAvailability::Stored)) => {
+            "API-Key über GEMINI_API_KEY erkannt (Keyring ebenfalls gespeichert)".to_owned()
+        }
+        (ApiKeyStatus::Missing, Some(KeyringAvailability::Unavailable(_))) => {
+            "Kein API-Key gefunden – System-Keyring nicht verfügbar".to_owned()
+        }
+        _ => status.label().to_owned(),
+    }
+}
+
+/// Löst den API-Key-Input für den Analyse-Worker auf (`GEMINI_API_KEY` > Sitzungsfeld > Keyring).
+pub fn resolve_analysis_api_key_input(
     env_key: Option<&str>,
     session_key: &str,
-) -> Result<ApiKey, String> {
+    keyring: Option<&KeyringAvailability>,
+) -> Result<AnalysisApiKeyInput, String> {
     if let Some(raw) = env_key.filter(|val| !val.trim().is_empty()) {
-        return ApiKey::new(raw).map_err(|err| err.to_string());
+        return ApiKey::new(raw)
+            .map(AnalysisApiKeyInput::Direct)
+            .map_err(|err| err.to_string());
     }
     if !session_key.trim().is_empty() {
-        return ApiKey::new(session_key).map_err(|err| err.to_string());
+        return ApiKey::new(session_key)
+            .map(AnalysisApiKeyInput::Direct)
+            .map_err(|err| err.to_string());
+    }
+    if matches!(
+        keyring,
+        Some(KeyringAvailability::Stored | KeyringAvailability::Locked)
+    ) {
+        return Ok(AnalysisApiKeyInput::FromKeyring);
     }
     Err(format!(
-        "Kein Gemini-API-Key verfügbar. Bitte Umgebungsvariable {GEMINI_API_KEY_ENV} setzen oder im Sitzungsfeld eintragen."
+        "Kein Gemini-API-Key verfügbar. Bitte Umgebungsvariable {GEMINI_API_KEY_ENV} setzen, \
+         einen Schlüssel im Sitzungsfeld eintragen oder im System-Keyring speichern."
     ))
-}
-
-/// Liest den aktuellen `GEMINI_API_KEY`-Wert aus der Prozessumgebung.
-#[must_use]
-pub fn read_env_api_key() -> Option<String> {
-    std::env::var(GEMINI_API_KEY_ENV).ok()
 }
 
 /// Editierbarer Formular- und Konfigurationszustand des Hauptfensters.
@@ -937,26 +1000,79 @@ mod tests {
     }
 
     #[test]
-    fn api_key_resolution_prefers_env_and_redacts_debug() {
-        assert_eq!(resolve_api_key_status(None, ""), ApiKeyStatus::Missing);
+    fn api_key_status_prefers_env_then_session_then_keyring() {
         assert_eq!(
-            resolve_api_key_status(None, "session-secret"),
+            resolve_api_key_status(None, "", None),
+            ApiKeyStatus::CheckingKeyring
+        );
+        assert_eq!(
+            resolve_api_key_status(None, "", Some(&KeyringAvailability::Empty)),
+            ApiKeyStatus::Missing
+        );
+        assert_eq!(
+            resolve_api_key_status(None, "", Some(&KeyringAvailability::Locked)),
+            ApiKeyStatus::KeyringLocked
+        );
+        assert_eq!(
+            resolve_api_key_status(None, "", Some(&KeyringAvailability::Stored)),
+            ApiKeyStatus::FromKeyring
+        );
+        assert_eq!(
+            resolve_api_key_status(None, "session-secret", Some(&KeyringAvailability::Stored)),
             ApiKeyStatus::FromSessionInput
         );
         assert_eq!(
-            resolve_api_key_status(Some("env-secret"), "session-secret"),
+            resolve_api_key_status(
+                Some("env-secret"),
+                "session-secret",
+                Some(&KeyringAvailability::Stored)
+            ),
             ApiKeyStatus::FromEnvironment
         );
-        assert!(resolve_effective_api_key(None, "  ").is_err());
-        assert!(resolve_effective_api_key(Some("env-key"), "").is_ok());
-        assert!(resolve_effective_api_key(None, "bad\nkey").is_err());
+        let env_plus_kr = format_api_key_status_subtitle(
+            ApiKeyStatus::FromEnvironment,
+            Some(&KeyringAvailability::Stored),
+        );
+        assert!(env_plus_kr.contains("GEMINI_API_KEY") && env_plus_kr.contains("Keyring"));
+        let missing_unavail = format_api_key_status_subtitle(
+            ApiKeyStatus::Missing,
+            Some(&KeyringAvailability::Unavailable("offline".to_owned())),
+        );
+        assert!(missing_unavail.contains("nicht verfügbar"));
+    }
+
+    #[test]
+    fn api_key_input_resolution_and_debug_redaction() {
+        assert!(
+            resolve_analysis_api_key_input(None, "  ", Some(&KeyringAvailability::Empty)).is_err()
+        );
+        assert_eq!(
+            resolve_analysis_api_key_input(None, "", Some(&KeyringAvailability::Stored)),
+            Ok(AnalysisApiKeyInput::FromKeyring)
+        );
+        assert_eq!(
+            resolve_analysis_api_key_input(None, "", Some(&KeyringAvailability::Locked)),
+            Ok(AnalysisApiKeyInput::FromKeyring)
+        );
+        assert!(matches!(
+            resolve_analysis_api_key_input(Some("env-key"), "", Some(&KeyringAvailability::Stored)),
+            Ok(AnalysisApiKeyInput::Direct(_))
+        ));
+        assert!(resolve_analysis_api_key_input(None, "bad\nkey", None).is_err());
+
+        let direct_dbg = format!(
+            "{:?}",
+            AnalysisApiKeyInput::Direct(ApiKey::new("super-secret-direct").expect("key"))
+        );
+        assert!(
+            !direct_dbg.contains("super-secret-direct") && direct_dbg.contains(REDACTED_MARKER)
+        );
 
         let (mut settings, warning) = GuiSettings::load_initial(&UserConfigSource::Disabled);
         assert!(warning.is_none());
         settings.session_api_key = "super-secret-value".to_owned();
         let debug_text = format!("{settings:?}");
-        assert!(!debug_text.contains("super-secret-value"));
-        assert!(debug_text.contains(REDACTED_MARKER));
+        assert!(!debug_text.contains("super-secret-value") && debug_text.contains(REDACTED_MARKER));
     }
 
     #[test]

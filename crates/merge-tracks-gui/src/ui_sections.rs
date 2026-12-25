@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 
+use merge_tracks_core::KeyringAvailability;
 use relm4::ComponentSender;
 use relm4::adw;
 use relm4::adw::prelude::*;
@@ -15,7 +16,10 @@ use relm4::gtk::{self, glib};
 use crate::app::{
     ActionMsg, App, AppMsg, ConfigMsg, DialogMsg, InputMsg, JobAction, NoticeMsg, SourceMsg,
 };
-use crate::state::{ApiKeyStatus, DiscoveryPreview, GuiSettings, PlanSummaryView, ProgressState};
+use crate::state::{
+    ApiKeyStatus, DiscoveryPreview, GuiSettings, PlanSummaryView, ProgressState,
+    format_api_key_status_subtitle,
+};
 
 /// Globales, Libadwaita-Theme-kompatibles CSS für Drop-Zone und Fehlerkarte.
 pub const APP_CSS: &str = r#"
@@ -179,6 +183,23 @@ impl InputSectionWidgets {
     }
 }
 
+/// Anzeigestatus für die Gemini-API-Sektion.
+#[derive(Debug)]
+pub struct LlmViewState<'a> {
+    /// Aufgelöster Status des API-Keys.
+    pub key_status: ApiKeyStatus,
+    /// Passiver Zustand des System-Keyrings (`None` während der initialen Prüfung).
+    pub keyring: Option<&'a KeyringAvailability>,
+    /// Aktueller Inhalt des RAM-Passwortfelds.
+    pub session_api_key: &'a str,
+    /// Konfigurierter Modellname.
+    pub model: &'a str,
+    /// Ob gerade Analyse oder Export läuft.
+    pub busy: bool,
+    /// Ob gerade eine Keyring-Schreib- oder Löschoperation läuft.
+    pub keyring_busy: bool,
+}
+
 /// Widget-Handles der Gemini-API-Sektion.
 #[derive(Debug)]
 pub struct LlmSectionWidgets {
@@ -186,33 +207,65 @@ pub struct LlmSectionWidgets {
     pub group: adw::PreferencesGroup,
     status_row: adw::ActionRow,
     status_icon: gtk::Image,
+    delete_keyring_btn: gtk::Button,
     session_key_entry: adw::PasswordEntryRow,
+    save_keyring_btn: gtk::Button,
     model_entry: adw::EntryRow,
 }
 
 impl LlmSectionWidgets {
-    /// Synchronisiert API-Key-Status und Modellname.
-    pub fn sync(
-        &self,
-        key_status: ApiKeyStatus,
-        model: &str,
-        busy: bool,
-        syncing: &Rc<Cell<bool>>,
-    ) {
-        self.status_row.set_subtitle(key_status.label());
-        let icon = if key_status == ApiKeyStatus::Missing {
-            "dialog-warning-symbolic"
-        } else {
-            "emblem-ok-symbolic"
-        };
-        self.status_icon.set_icon_name(Some(icon));
+    /// Synchronisiert API-Key-Status, Keyring-Buttons, Passwortfeld und Modellname.
+    pub fn sync(&self, view: &LlmViewState<'_>, syncing: &Rc<Cell<bool>>) {
+        let subtitle = format_api_key_status_subtitle(view.key_status, view.keyring);
+        self.status_row.set_subtitle(&subtitle);
+        self.status_icon
+            .set_icon_name(Some(status_icon_name(view.key_status)));
+        self.sync_keyring_buttons(view);
         with_sync_guard(syncing, || {
-            if self.model_entry.text().as_str() != model {
-                self.model_entry.set_text(model);
+            if self.session_key_entry.text().as_str() != view.session_api_key {
+                self.session_key_entry.set_text(view.session_api_key);
+            }
+            if self.model_entry.text().as_str() != view.model {
+                self.model_entry.set_text(view.model);
             }
         });
-        let _ = &self.session_key_entry;
-        self.group.set_sensitive(!busy);
+        self.group.set_sensitive(!view.busy);
+    }
+
+    fn sync_keyring_buttons(&self, view: &LlmViewState<'_>) {
+        let keyring_stored = matches!(view.keyring, Some(KeyringAvailability::Stored));
+        self.delete_keyring_btn.set_visible(keyring_stored);
+        self.delete_keyring_btn
+            .set_sensitive(!view.busy && !view.keyring_busy);
+
+        let keyring_unavailable = matches!(
+            view.keyring,
+            None | Some(KeyringAvailability::Unavailable(_))
+        );
+        let can_save = !view.busy
+            && !view.keyring_busy
+            && !view.session_api_key.trim().is_empty()
+            && !keyring_unavailable;
+        self.save_keyring_btn.set_sensitive(can_save);
+        let save_tooltip = match view.keyring {
+            Some(KeyringAvailability::Unavailable(reason)) => {
+                format!("System-Keyring nicht verfügbar: {reason}")
+            }
+            None => "System-Keyring wird noch geprüft…".to_owned(),
+            _ => "API-Key dauerhaft im System-Keyring speichern".to_owned(),
+        };
+        self.save_keyring_btn.set_tooltip_text(Some(&save_tooltip));
+    }
+}
+
+fn status_icon_name(status: ApiKeyStatus) -> &'static str {
+    match status {
+        ApiKeyStatus::FromEnvironment
+        | ApiKeyStatus::FromSessionInput
+        | ApiKeyStatus::FromKeyring => "emblem-ok-symbolic",
+        ApiKeyStatus::KeyringLocked => "changes-prevent-symbolic",
+        ApiKeyStatus::CheckingKeyring => "dialog-information-symbolic",
+        ApiKeyStatus::Missing => "dialog-warning-symbolic",
     }
 }
 
@@ -478,22 +531,40 @@ fn build_overwrite_row(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) 
 
 fn build_llm_section(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) -> LlmSectionWidgets {
     let group = build_preferences_group("Gemini API");
-    let status_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+    let status_icon = gtk::Image::from_icon_name("dialog-information-symbolic");
     let status_row = adw::ActionRow::builder()
         .title("API-Key-Status")
-        .subtitle(ApiKeyStatus::Missing.label())
+        .subtitle(ApiKeyStatus::CheckingKeyring.label())
         .use_markup(false)
         .build();
     status_row.add_prefix(&status_icon);
+    let delete_keyring_btn = suffix_button("Aus Keyring löschen", sender.clone(), || {
+        AppMsg::Input(InputMsg::Config(ConfigMsg::DeleteApiKeyFromKeyring))
+    });
+    delete_keyring_btn.add_css_class("destructive-action");
+    delete_keyring_btn.set_tooltip_text(Some(
+        "Gespeicherten API-Key aus dem System-Keyring entfernen",
+    ));
+    delete_keyring_btn.set_visible(false);
+    status_row.add_suffix(&delete_keyring_btn);
+
     let session_key_entry = adw::PasswordEntryRow::builder()
-        .title("Sitzungs-API-Key (optional, nur im RAM)")
+        .title("API-Key (Sitzung im RAM oder im Keyring speichern)")
         .use_markup(false)
         .build();
+    let save_keyring_btn = suffix_button("Im Keyring speichern", sender.clone(), || {
+        AppMsg::Input(InputMsg::Config(ConfigMsg::SaveApiKeyToKeyring))
+    });
+    save_keyring_btn.set_sensitive(false);
+    session_key_entry.add_suffix(&save_keyring_btn);
     let key_tx = sender.clone();
+    let key_guard = Rc::clone(syncing);
     session_key_entry.connect_changed(move |row| {
-        key_tx.input(AppMsg::Input(InputMsg::Config(
-            ConfigMsg::SessionApiKeyChanged(row.text().to_string()),
-        )));
+        if !key_guard.get() {
+            key_tx.input(AppMsg::Input(InputMsg::Config(
+                ConfigMsg::SessionApiKeyChanged(row.text().to_string()),
+            )));
+        }
     });
     let model_entry = adw::EntryRow::builder()
         .title("Gemini-Modell")
@@ -516,7 +587,9 @@ fn build_llm_section(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) ->
         group,
         status_row,
         status_icon,
+        delete_keyring_btn,
         session_key_entry,
+        save_keyring_btn,
         model_entry,
     }
 }

@@ -6,7 +6,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use merge_tracks_core::{
-    AnalysisOutcome, RunExportRequest, SplitValidationMode, UserConfigSource, save_merge_plan,
+    AnalysisOutcome, ApiKey, KeyringAvailability, RunExportRequest, SplitValidationMode,
+    UserConfigSource, save_merge_plan,
 };
 use relm4::adw;
 use relm4::adw::prelude::*;
@@ -19,9 +20,9 @@ use crate::dialogs;
 use crate::state::{
     ApiKeyStatus, DiscoveryPreview, GuiSettings, OperationKind, PlanSummaryView, ProgressState,
     build_plan_summary, classify_dropped_paths, inspect_selected_directory, read_env_api_key,
-    resolve_api_key_status, resolve_effective_api_key, validate_prompt_live,
+    resolve_analysis_api_key_input, resolve_api_key_status, validate_prompt_live,
 };
-use crate::ui_sections::{APP_CSS, GuiSections, PauseField};
+use crate::ui_sections::{APP_CSS, GuiSections, LlmViewState, PauseField};
 use crate::worker::{AnalysisJob, ExportJob, PipelineWorker, WorkerInput, WorkerOutput};
 
 /// Nachrichten zum Öffnen nativer `xdg-desktop-portal`-Dialoge.
@@ -67,6 +68,10 @@ pub enum ConfigMsg {
     SetOverwrite(bool),
     /// Sitzungs-API-Key wurde geändert (nur RAM).
     SessionApiKeyChanged(String),
+    /// Speichert den eingegebenen API-Key im System-Keyring.
+    SaveApiKeyToKeyring,
+    /// Entfernt den gespeicherten API-Key aus dem System-Keyring.
+    DeleteApiKeyFromKeyring,
     /// Gemini-Modellname wurde geändert.
     ModelChanged(String),
     /// Prompt-Template wurde bearbeitet.
@@ -172,6 +177,8 @@ pub struct App {
     last_summary: Option<PlanSummaryView>,
     last_error: Option<(String, String)>,
     drag_active: bool,
+    keyring_availability: Option<KeyringAvailability>,
+    keyring_busy: bool,
 }
 
 #[relm4::component(pub)]
@@ -262,6 +269,7 @@ impl SimpleComponent for App {
         model.toast_overlay = widgets.toast_overlay.clone();
         model.sections.append_to(&widgets.content_box);
         attach_drop_target(&root, &sender);
+        model.worker.emit(WorkerInput::CheckKeyring);
         model.sync_all_sections();
         ComponentParts { model, widgets }
     }
@@ -304,6 +312,8 @@ impl App {
             last_summary: None,
             last_error: None,
             drag_active: false,
+            keyring_availability: None,
+            keyring_busy: false,
         }
     }
 
@@ -312,7 +322,7 @@ impl App {
     }
 
     fn can_start_analysis(&self) -> bool {
-        !self.is_busy() && self.settings.audio_dir.is_some()
+        !self.is_busy() && !self.keyring_busy && self.settings.audio_dir.is_some()
     }
 
     fn can_export(&self) -> bool {
@@ -321,7 +331,11 @@ impl App {
 
     fn current_api_key_status(&self) -> ApiKeyStatus {
         let env_key = read_env_api_key();
-        resolve_api_key_status(env_key.as_deref(), &self.settings.session_api_key)
+        resolve_api_key_status(
+            env_key.as_deref(),
+            &self.settings.session_api_key,
+            self.keyring_availability.as_ref(),
+        )
     }
 
     fn handle_dialog(&self, msg: DialogMsg, sender: ComponentSender<Self>) {
@@ -381,12 +395,14 @@ impl App {
             ConfigMsg::SetOverwrite(flag) => self.settings.overwrite = flag,
             ConfigMsg::SessionApiKeyChanged(value) => self.settings.session_api_key = value,
             ConfigMsg::ModelChanged(model) => self.settings.llm_model = model,
-            other => self.handle_template_or_pause_msg(other),
+            other => self.handle_keyring_or_template_msg(other),
         }
     }
 
-    fn handle_template_or_pause_msg(&mut self, msg: ConfigMsg) {
+    fn handle_keyring_or_template_msg(&mut self, msg: ConfigMsg) {
         match msg {
+            ConfigMsg::SaveApiKeyToKeyring => self.save_api_key_to_keyring(),
+            ConfigMsg::DeleteApiKeyFromKeyring => self.delete_api_key_from_keyring(),
             ConfigMsg::PromptChanged(template) => self.set_prompt(template),
             ConfigMsg::ResetPromptDefault => {
                 self.settings.reset_prompt_default();
@@ -431,17 +447,90 @@ impl App {
     }
 
     fn handle_worker_output(&mut self, output: WorkerOutput) {
-        let job_id = worker_output_job_id(&output);
-        if self.active_job_id != Some(job_id) {
+        if self.handle_keyring_output(&output) {
             return;
         }
+        if worker_output_job_id(&output) != self.active_job_id || self.active_job_id.is_none() {
+            return;
+        }
+        self.dispatch_job_output(output);
+    }
+
+    fn dispatch_job_output(&mut self, output: WorkerOutput) {
         match output {
             WorkerOutput::PipelineEvent { event, .. } => self.progress.apply_event(&event),
             WorkerOutput::AnalysisCompleted { outcome, .. } => self.finish_analysis(*outcome),
             WorkerOutput::ExportCompleted { result, .. } => self.finish_export(result),
             WorkerOutput::Cancelled { .. } => self.finish_cancelled(),
             WorkerOutput::Failed { title, detail, .. } => self.finish_failed(title, detail),
+            _ => {}
         }
+    }
+
+    fn handle_keyring_output(&mut self, output: &WorkerOutput) -> bool {
+        match output {
+            WorkerOutput::KeyringChecked(availability) => {
+                self.keyring_availability = Some(availability.clone());
+            }
+            WorkerOutput::KeyringSaved => self.finish_keyring_saved(),
+            WorkerOutput::KeyringDeleted { removed } => self.finish_keyring_deleted(*removed),
+            WorkerOutput::KeyringFailed {
+                title,
+                detail,
+                availability,
+            } => {
+                self.keyring_busy = false;
+                if let Some(updated) = availability {
+                    self.keyring_availability = Some(updated.clone());
+                }
+                self.last_error = Some((title.clone(), detail.clone()));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn finish_keyring_saved(&mut self) {
+        self.keyring_busy = false;
+        self.settings.session_api_key.clear();
+        self.keyring_availability = Some(KeyringAvailability::Stored);
+        let env_set = read_env_api_key().is_some_and(|val| !val.trim().is_empty());
+        let msg = if env_set {
+            "API-Key im System-Keyring gespeichert (GEMINI_API_KEY hat aktuell Vorrang)."
+        } else {
+            "API-Key sicher im System-Keyring gespeichert."
+        };
+        self.show_toast(msg);
+    }
+
+    fn finish_keyring_deleted(&mut self, removed: bool) {
+        self.keyring_busy = false;
+        self.keyring_availability = Some(KeyringAvailability::Empty);
+        let msg = if removed {
+            "API-Key aus dem System-Keyring entfernt."
+        } else {
+            "Im System-Keyring war kein API-Key gespeichert."
+        };
+        self.show_toast(msg);
+    }
+
+    fn save_api_key_to_keyring(&mut self) {
+        let key = match ApiKey::new(&self.settings.session_api_key) {
+            Ok(key) => key,
+            Err(err) => {
+                self.last_error = Some(("Ungültiger API-Key".to_owned(), err.to_string()));
+                return;
+            }
+        };
+        self.keyring_busy = true;
+        self.last_error = None;
+        self.worker.emit(WorkerInput::SaveApiKeyToKeyring(key));
+    }
+
+    fn delete_api_key_from_keyring(&mut self) {
+        self.keyring_busy = true;
+        self.last_error = None;
+        self.worker.emit(WorkerInput::DeleteApiKeyFromKeyring);
     }
 
     fn select_audio_dir(&mut self, dir: PathBuf) {
@@ -500,14 +589,17 @@ impl App {
 
     fn start_analysis(&mut self) {
         let env_key = read_env_api_key();
-        let api_key =
-            match resolve_effective_api_key(env_key.as_deref(), &self.settings.session_api_key) {
-                Ok(key) => key,
-                Err(detail) => {
-                    self.last_error = Some(("API-Key fehlt".to_owned(), detail));
-                    return;
-                }
-            };
+        let api_key = match resolve_analysis_api_key_input(
+            env_key.as_deref(),
+            &self.settings.session_api_key,
+            self.keyring_availability.as_ref(),
+        ) {
+            Ok(key) => key,
+            Err(detail) => {
+                self.last_error = Some(("API-Key fehlt".to_owned(), detail));
+                return;
+            }
+        };
         let (config, request) = match self
             .settings
             .build_analyze_request(UserConfigSource::SystemDefault)
@@ -649,9 +741,14 @@ impl App {
             &self.syncing,
         );
         self.sections.llm.sync(
-            self.current_api_key_status(),
-            &self.settings.llm_model,
-            busy,
+            &LlmViewState {
+                key_status: self.current_api_key_status(),
+                keyring: self.keyring_availability.as_ref(),
+                session_api_key: &self.settings.session_api_key,
+                model: &self.settings.llm_model,
+                busy,
+                keyring_busy: self.keyring_busy,
+            },
             &self.syncing,
         );
         self.sections.config.sync(
@@ -726,12 +823,16 @@ fn build_toast(text: &str) -> adw::Toast {
     adw::Toast::builder().title(text).use_markup(false).build()
 }
 
-fn worker_output_job_id(output: &WorkerOutput) -> u64 {
+fn worker_output_job_id(output: &WorkerOutput) -> Option<u64> {
     match output {
         WorkerOutput::PipelineEvent { job_id, .. }
         | WorkerOutput::AnalysisCompleted { job_id, .. }
         | WorkerOutput::ExportCompleted { job_id, .. }
         | WorkerOutput::Cancelled { job_id }
-        | WorkerOutput::Failed { job_id, .. } => *job_id,
+        | WorkerOutput::Failed { job_id, .. } => Some(*job_id),
+        WorkerOutput::KeyringChecked(_)
+        | WorkerOutput::KeyringSaved
+        | WorkerOutput::KeyringDeleted { .. }
+        | WorkerOutput::KeyringFailed { .. } => None,
     }
 }

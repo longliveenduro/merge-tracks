@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, Parser, Subcommand};
 use merge_tracks_core::{APP_NAME, VERSION};
 
 /// Befehlszeilenargumente für `merge-tracks`.
@@ -10,9 +10,15 @@ use merge_tracks_core::{APP_NAME, VERSION};
 #[command(
     name = APP_NAME,
     version = VERSION,
-    about = "Führt Hörbuch-MP3-Tracks mit kontextsensiblen Pausen und Metadaten zusammen"
+    about = "Führt Hörbuch-MP3-Tracks mit kontextsensiblen Pausen und Metadaten zusammen",
+    subcommand_negates_reqs = true,
+    args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
+    /// Optionale Unterbefehle (z. B. `api-key` zur Verwaltung im System-Keyring).
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+
     /// Verzeichnis mit den durchnummerierten `track{i}.mp3`-Dateien.
     #[arg(long, value_name = "DIR", required_unless_present = "from_plan")]
     pub dir: Option<PathBuf>,
@@ -86,8 +92,34 @@ pub struct Cli {
     pub model: Option<String>,
 
     /// Ausführlichere Log-Ausgaben auf `stderr` (`-v` Debug, `-vv` Trace).
-    #[arg(short, long, action = ArgAction::Count)]
+    #[arg(short, long, action = ArgAction::Count, global = true)]
     pub verbose: u8,
+}
+
+/// Top-Level-Unterbefehle der CLI.
+#[derive(Debug, Subcommand)]
+pub enum CliCommand {
+    /// Verwaltet den Gemini-API-Key im System-Keyring.
+    ApiKey {
+        /// Auszuführende Keyring-Aktion.
+        #[command(subcommand)]
+        action: ApiKeyCommand,
+    },
+}
+
+/// Aktionen für `merge-tracks api-key`.
+#[derive(Debug, Subcommand)]
+pub enum ApiKeyCommand {
+    /// Speichert den Gemini-API-Key sicher im System-Keyring.
+    Set {
+        /// Liest den API-Key als eine Zeile von `stdin` (z. B. für Skripte oder Pipes).
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Zeigt den Status von `GEMINI_API_KEY` und System-Keyring (ohne Klartext).
+    Status,
+    /// Löscht den gespeicherten Gemini-API-Key aus dem System-Keyring.
+    Delete,
 }
 
 #[cfg(test)]
@@ -195,6 +227,7 @@ mod tests {
                 "--model",
                 "other",
             ],
+            &["merge-tracks", "--dir", "audio", "api-key", "status"],
         ];
         for args in cases {
             assert!(
@@ -202,5 +235,43 @@ mod tests {
                 "expected clap rejection for {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_api_key_subcommands() {
+        let set_tty = Cli::try_parse_from(["merge-tracks", "api-key", "set"]).expect("set");
+        assert!(matches!(
+            set_tty.command,
+            Some(CliCommand::ApiKey {
+                action: ApiKeyCommand::Set { stdin: false }
+            })
+        ));
+
+        let set_stdin =
+            Cli::try_parse_from(["merge-tracks", "api-key", "set", "--stdin"]).expect("set stdin");
+        assert!(matches!(
+            set_stdin.command,
+            Some(CliCommand::ApiKey {
+                action: ApiKeyCommand::Set { stdin: true }
+            })
+        ));
+
+        let status = Cli::try_parse_from(["merge-tracks", "api-key", "status", "-v"])
+            .expect("status with global verbose");
+        assert_eq!(status.verbose, 1);
+        assert!(matches!(
+            status.command,
+            Some(CliCommand::ApiKey {
+                action: ApiKeyCommand::Status
+            })
+        ));
+
+        let delete = Cli::try_parse_from(["merge-tracks", "api-key", "delete"]).expect("delete");
+        assert!(matches!(
+            delete.command,
+            Some(CliCommand::ApiKey {
+                action: ApiKeyCommand::Delete
+            })
+        ));
     }
 }

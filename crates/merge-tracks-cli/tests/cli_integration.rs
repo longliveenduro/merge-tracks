@@ -13,8 +13,17 @@ fn cli_cmd(home_dir: &Path, xdg_dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_merge-tracks"));
     cmd.env("HOME", home_dir);
     cmd.env("XDG_CONFIG_HOME", xdg_dir);
+    cmd.env("XDG_RUNTIME_DIR", xdg_dir);
+    cmd.env("XDG_DATA_HOME", xdg_dir);
+    cmd.env(
+        "DBUS_SESSION_BUS_ADDRESS",
+        "unix:path=/nonexistent/merge-tracks-no-dbus",
+    );
     cmd.env_remove("GEMINI_API_KEY");
     cmd.env_remove("RUST_LOG");
+    cmd.env_remove("SNAP");
+    cmd.env_remove("SNAP_NAME");
+    cmd.env_remove("FLATPAK_ID");
     cmd
 }
 
@@ -337,4 +346,30 @@ fn missing_api_key_and_conflicting_flags_report_clear_errors() {
         .expect("run conflict");
     assert!(!conflict.status.success());
     assert!(stderr_str(&conflict).contains("--auto"));
+}
+
+#[test]
+fn api_key_status_and_non_tty_set_behave_cleanly_without_dbus() {
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let xdg = tmp.path().join("xdg");
+
+    let status = cli_cmd(&home, &xdg)
+        .args(["api-key", "status"])
+        .output()
+        .expect("run api-key status");
+    assert!(status.status.success(), "stderr: {}", stderr_str(&status));
+    let status_out = stdout_str(&status);
+    assert!(status_out.contains("GEMINI_API_KEY: nicht gesetzt"));
+    assert!(status_out.contains("nicht verfügbar"));
+
+    let set_non_tty = cli_cmd(&home, &xdg)
+        .args(["api-key", "set"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run api-key set non-tty");
+    assert!(!set_non_tty.status.success());
+    assert!(stderr_str(&set_non_tty).contains("--stdin"));
 }

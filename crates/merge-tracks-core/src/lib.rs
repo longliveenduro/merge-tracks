@@ -8,6 +8,7 @@ pub mod audio;
 pub mod config;
 pub mod discovery;
 pub mod ffmpeg;
+pub mod keyring;
 pub mod llm;
 pub mod model;
 pub mod pipeline;
@@ -34,6 +35,12 @@ pub use ffmpeg::{
     ExportResult, FfmpegCommandSpec, FfmpegError, FilterGraph, ProgressParser,
     build_ffmpeg_command, build_filter_graph, export_merge_plan, export_merge_plan_with_progress,
     parse_progress_output, resolve_plan_output_path,
+};
+pub use keyring::{
+    ApiKeyResolutionError, ApiKeySource, ApiKeyStore, GEMINI_API_KEY_ACCOUNT, GEMINI_API_KEY_LABEL,
+    InMemoryApiKeyStore, KEYRING_APPLICATION, KEYRING_SCHEMA, KeyringAvailability, KeyringError,
+    ResolvedApiKey, SimulatedKeyringFailure, SystemKeyring, gemini_attributes,
+    probe_keyring_availability, read_env_api_key, resolve_gemini_api_key,
 };
 pub use llm::{
     AnalysisRequest, ApiKey, AudioInput, ChapterIdentification, DEFAULT_AUDIO_MIME_TYPE,
@@ -100,6 +107,10 @@ pub enum CoreError {
     /// Fehler beim Erstellen des `ffmpeg`-Filter-Graphs oder beim Audio-Export.
     #[error(transparent)]
     Ffmpeg(#[from] ffmpeg::FfmpegError),
+
+    /// Fehler beim Zugriff auf den System-Keyring.
+    #[error(transparent)]
+    Keyring(#[from] keyring::KeyringError),
 
     /// Fehler bei der multimodalen LLM-Analyse oder der Provider-API.
     #[error(transparent)]
@@ -195,6 +206,15 @@ mod tests {
         let expected = ffmpeg_err.to_string();
         let core_err = CoreError::from(ffmpeg_err);
         assert!(matches!(core_err, CoreError::Ffmpeg(_)));
+        assert_eq!(core_err.to_string(), expected);
+    }
+
+    #[test]
+    fn keyring_error_converts_into_core_error() {
+        let keyring_err = KeyringError::Dismissed;
+        let expected = keyring_err.to_string();
+        let core_err = CoreError::from(keyring_err);
+        assert!(matches!(core_err, CoreError::Keyring(_)));
         assert_eq!(core_err.to_string(), expected);
     }
 
