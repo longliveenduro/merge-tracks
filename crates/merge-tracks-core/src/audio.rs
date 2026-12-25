@@ -1128,6 +1128,7 @@ Encoders:
             noise_db: -0.0,
             min_duration_sec: 0.5,
             snap_window_sec: 2.0,
+            ..SilenceConfig::default()
         };
         assert_eq!(
             format_silencedetect_filter(&zero_cfg),

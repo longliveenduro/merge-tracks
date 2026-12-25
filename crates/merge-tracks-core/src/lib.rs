@@ -9,6 +9,7 @@ pub mod config;
 pub mod discovery;
 pub mod model;
 pub mod sanitize;
+pub mod snapper;
 
 pub use audio::{
     AudioError, AudioFormatReport, AudioProbe, AudioToolchainInfo, AudioTools, DEFAULT_FFMPEG_BIN,
@@ -29,6 +30,14 @@ pub use model::{
 pub use sanitize::{
     MAX_FILENAME_BYTES, SanitizeError, is_safe_filename, safe_output_path, sanitize_filename,
     sanitize_mp3_filename,
+};
+pub use snapper::{
+    DEFAULT_DISTANCE_WEIGHT, DEFAULT_DURATION_SATURATION_SEC, DEFAULT_DURATION_WEIGHT,
+    DEFAULT_HIGH_CONFIDENCE_MAX_DRIFT_SEC, DEFAULT_HIGH_CONFIDENCE_MIN_SILENCE_SEC,
+    DEFAULT_MIN_EDGE_DISTANCE_SEC, DEFAULT_MIN_SPLIT_DISTANCE_SEC, PlanValidationIssue,
+    RejectedSplit, SnapMatch, SnapResult, SnapWarning, SnapperConfig, SnapperError, SplitProposal,
+    SplitRejectionReason, SplitValidationMode, apply_to_merge_plan, find_best_silence_match,
+    normalize_between_track_pauses, snap_proposals, validate_merge_plan_splits,
 };
 
 /// Anwendungsname für CLI, GUI und Logging.
@@ -59,6 +68,10 @@ pub enum CoreError {
     /// Fehler bei der Bereinigung eines Zieldateinamens.
     #[error(transparent)]
     Sanitize(#[from] sanitize::SanitizeError),
+
+    /// Fehler beim Einrasten oder Validieren interner Schnitt- und Pausenpunkte.
+    #[error(transparent)]
+    Snapper(#[from] snapper::SnapperError),
 
     /// Platzhalterfehler für noch nicht umgesetzte Module.
     #[error("Funktion noch nicht implementiert: {0}")]
@@ -142,6 +155,18 @@ mod tests {
         let expected = sanitize_err.to_string();
         let core_err = CoreError::from(sanitize_err);
         assert!(matches!(core_err, CoreError::Sanitize(_)));
+        assert_eq!(core_err.to_string(), expected);
+    }
+
+    #[test]
+    fn snapper_error_converts_into_core_error() {
+        let snapper_err = SnapperError::InvalidConfig {
+            field: "snap_window_sec",
+            reason: "negativ".to_owned(),
+        };
+        let expected = snapper_err.to_string();
+        let core_err = CoreError::from(snapper_err);
+        assert!(matches!(core_err, CoreError::Snapper(_)));
         assert_eq!(core_err.to_string(), expected);
     }
 }

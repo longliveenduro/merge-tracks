@@ -340,6 +340,10 @@ pub struct SilenceConfig {
     pub min_duration_sec: f64,
     /// Suchfenster `±snap_window_sec` um LLM-Zeitstempel in Sekunden (`>= 0.0`).
     pub snap_window_sec: f64,
+    /// Mindestabstand zwischen zwei internen Splits im selben Track in Sekunden (`>= 0.0`).
+    pub min_split_distance_sec: f64,
+    /// Mindestabstand eines internen Splits zu Track-Anfang und -Ende in Sekunden (`>= 0.0`).
+    pub min_edge_distance_sec: f64,
 }
 
 impl Default for SilenceConfig {
@@ -348,6 +352,8 @@ impl Default for SilenceConfig {
             noise_db: -35.0,
             min_duration_sec: 0.25,
             snap_window_sec: 2.0,
+            min_split_distance_sec: 1.0,
+            min_edge_distance_sec: 0.25,
         }
     }
 }
@@ -373,7 +379,18 @@ impl SilenceConfig {
                 ),
             });
         }
-        ensure_non_negative_finite("silence.snap_window_sec", self.snap_window_sec)
+        let non_negative_fields = [
+            ("silence.snap_window_sec", self.snap_window_sec),
+            (
+                "silence.min_split_distance_sec",
+                self.min_split_distance_sec,
+            ),
+            ("silence.min_edge_distance_sec", self.min_edge_distance_sec),
+        ];
+        for (field, value) in non_negative_fields {
+            ensure_non_negative_finite(field, value)?;
+        }
+        Ok(())
     }
 }
 
@@ -461,6 +478,10 @@ pub struct SilenceOverrides {
     pub min_duration_sec: Option<f64>,
     /// Überschreibt `snap_window_sec`.
     pub snap_window_sec: Option<f64>,
+    /// Überschreibt `min_split_distance_sec`.
+    pub min_split_distance_sec: Option<f64>,
+    /// Überschreibt `min_edge_distance_sec`.
+    pub min_edge_distance_sec: Option<f64>,
 }
 
 impl ConfigOverrides {
@@ -619,6 +640,14 @@ impl SilenceConfig {
         apply_opt(&mut self.noise_db, overrides.noise_db);
         apply_opt(&mut self.min_duration_sec, overrides.min_duration_sec);
         apply_opt(&mut self.snap_window_sec, overrides.snap_window_sec);
+        apply_opt(
+            &mut self.min_split_distance_sec,
+            overrides.min_split_distance_sec,
+        );
+        apply_opt(
+            &mut self.min_edge_distance_sec,
+            overrides.min_edge_distance_sec,
+        );
     }
 }
 
@@ -810,6 +839,8 @@ mod tests {
         assert_eq!(cfg.silence.noise_db, -35.0);
         assert_eq!(cfg.silence.min_duration_sec, 0.25);
         assert_eq!(cfg.silence.snap_window_sec, 2.0);
+        assert_eq!(cfg.silence.min_split_distance_sec, 1.0);
+        assert_eq!(cfg.silence.min_edge_distance_sec, 0.25);
         assert!(cfg.validate().is_ok());
     }
 
@@ -1069,6 +1100,62 @@ between_tracks_sec = 3.0
             cfg.validate(),
             Err(ConfigError::InvalidValue { .. })
         ));
+
+        for (mut_cfg, field) in [
+            (
+                {
+                    let mut c = Config::default();
+                    c.silence.min_split_distance_sec = -0.1;
+                    c
+                },
+                "silence.min_split_distance_sec",
+            ),
+            (
+                {
+                    let mut c = Config::default();
+                    c.silence.min_split_distance_sec = f64::NAN;
+                    c
+                },
+                "silence.min_split_distance_sec",
+            ),
+            (
+                {
+                    let mut c = Config::default();
+                    c.silence.min_edge_distance_sec = -0.5;
+                    c
+                },
+                "silence.min_edge_distance_sec",
+            ),
+            (
+                {
+                    let mut c = Config::default();
+                    c.silence.min_edge_distance_sec = f64::NAN;
+                    c
+                },
+                "silence.min_edge_distance_sec",
+            ),
+        ] {
+            let err = mut_cfg.validate().expect_err("invalid silence distance");
+            assert!(matches!(err, ConfigError::InvalidValue { field: f, .. } if f == field));
+        }
+    }
+
+    #[test]
+    fn silence_distance_overrides_apply_from_toml() {
+        let overrides = ConfigOverrides::from_toml_str(
+            r#"
+[silence]
+min_split_distance_sec = 1.75
+min_edge_distance_sec = 0.5
+"#,
+        )
+        .expect("overrides should parse");
+        let mut cfg = Config::default();
+        cfg.apply_overrides(overrides);
+        cfg.validate().expect("overridden config should be valid");
+        assert_eq!(cfg.silence.min_split_distance_sec, 1.75);
+        assert_eq!(cfg.silence.min_edge_distance_sec, 0.5);
+        assert_eq!(cfg.silence.snap_window_sec, 2.0);
     }
 
     #[test]
