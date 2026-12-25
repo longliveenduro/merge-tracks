@@ -11,6 +11,7 @@ pub mod ffmpeg;
 pub mod model;
 pub mod sanitize;
 pub mod snapper;
+pub mod transcript;
 
 pub use audio::{
     AudioError, AudioFormatReport, AudioProbe, AudioToolchainInfo, AudioTools, DEFAULT_FFMPEG_BIN,
@@ -45,6 +46,16 @@ pub use snapper::{
     RejectedSplit, SnapMatch, SnapResult, SnapWarning, SnapperConfig, SnapperError, SplitProposal,
     SplitRejectionReason, SplitValidationMode, apply_to_merge_plan, find_best_silence_match,
     normalize_between_track_pauses, snap_proposals, validate_merge_plan_splits,
+};
+pub use transcript::{
+    ChapterAlternative, ChapterEntry, ChapterKind, ChapterSection, DEFAULT_BONUS_HEADINGS,
+    DEFAULT_HTTP_TIMEOUT_SECS, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_TRANSCRIPT_BYTES, FetchOptions,
+    GOOGLE_DOCS_HOST, GoogleDocRef, RawTranscript, SUPPORTED_LOCAL_EXTENSIONS, TranscriptDocument,
+    TranscriptError, TranscriptParseOptions, TranscriptSource, TranscriptSourceSpec,
+    TranscriptWarning, classify_transcript_source, fetch_and_parse_transcript, fetch_google_doc,
+    fetch_transcript, is_google_doc_url, load_local_transcript, load_local_transcript_with_limit,
+    normalize_transcript_text, parse_google_doc_url, parse_transcript, parse_transcript_str,
+    strip_prompt_blocks,
 };
 
 /// Anwendungsname für CLI, GUI und Logging.
@@ -83,6 +94,10 @@ pub enum CoreError {
     /// Fehler beim Einrasten oder Validieren interner Schnitt- und Pausenpunkte.
     #[error(transparent)]
     Snapper(#[from] snapper::SnapperError),
+
+    /// Fehler beim Abrufen, Bereinigen oder Parsen eines Transcripts.
+    #[error(transparent)]
+    Transcript(#[from] transcript::TranscriptError),
 
     /// Platzhalterfehler für noch nicht umgesetzte Module.
     #[error("Funktion noch nicht implementiert: {0}")]
@@ -187,6 +202,15 @@ mod tests {
         let expected = snapper_err.to_string();
         let core_err = CoreError::from(snapper_err);
         assert!(matches!(core_err, CoreError::Snapper(_)));
+        assert_eq!(core_err.to_string(), expected);
+    }
+
+    #[test]
+    fn transcript_error_converts_into_core_error() {
+        let transcript_err = TranscriptError::EmptyTranscript;
+        let expected = transcript_err.to_string();
+        let core_err = CoreError::from(transcript_err);
+        assert!(matches!(core_err, CoreError::Transcript(_)));
         assert_eq!(core_err.to_string(), expected);
     }
 }
