@@ -1,0 +1,33 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+*.pdb
+
+# Coverage / Profiling
+/lcov.info
+*.profraw
+*.profdata
+
+# Temporäre und Arbeits-Audio-Dateien
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.ogg
+*.opus
+*.aac
+*.tmp
+
+# Lokale Konfigurationen und Secrets
+.env
+.env.*
+.merge-tracks.toml
+
+# Editor / Betriebssystem
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

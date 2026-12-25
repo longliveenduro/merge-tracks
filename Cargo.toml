@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/merge-tracks-core",
+    "crates/merge-tracks-cli",
+    "crates/merge-tracks-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+repository = "https://github.com/longliveenduro/merge-tracks"
+authors = ["Chris Wewerka"]
+
+[workspace.dependencies]
+merge-tracks-core = { path = "crates/merge-tracks-core" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+# Weitere Stack-Crates aus docs/PLAN.md §2.1 (z. B. serde, toml, tokio, reqwest,
+# schemars, tracing, async-trait) werden in T2–T8 ergänzt, sobald sie genutzt werden,
+# um `cargo::unused_workspace_dependencies`-Warnungen zu vermeiden.
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+cognitive_complexity = "deny"
+too_many_lines = "warn"
+too_many_arguments = "warn"

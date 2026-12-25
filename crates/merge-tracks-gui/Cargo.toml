@@ -1,0 +1,14 @@
+[package]
+name = "merge-tracks-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+merge-tracks-core.workspace = true
+
+[lints]
+workspace = true

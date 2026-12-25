@@ -2,7 +2,7 @@
 
 **merge-tracks** ist ein in Rust entwickeltes Werkzeug für **Ubuntu 26.04 LTS (64-bit, Wayland)**, mit dem einzelne Hörbuch-MP3-Dateien (`track{i}.mp3`) automatisiert und kontextsensibel zu einem fertigen Kapitel-Track zusammengeführt werden – inklusive natürlicher Pausen **zwischen und innerhalb** der MP3-Dateien, eingebettetem Cover-Art und vollständigen ID3v2.3-Metadaten.
 
-> **Projektstatus:** Planungsphase abgeschlossen (Lösung von [Issue #1](https://github.com/longliveenduro/merge-tracks/issues/1)). Es existiert noch kein Produktivcode; die Umsetzung startet mit Milestone **M1** (Ticket **T1**: Rust-Workspace, CI-Pipeline & Komplexitäts-Gates).
+> **Projektstatus:** Milestone **M1** läuft: Der 3-Crate-Rust-Workspace, die CI-Pipeline und die Komplexitäts-Gates ([Issue #3](https://github.com/longliveenduro/merge-tracks/issues/3) / T1) sind eingerichtet. Als Nächstes folgen die Konfiguration (T2) und das `MergePlan`-Domänenmodell (T3).
 
 ## Kernfunktionen (geplant)
 
@@ -32,3 +32,18 @@ Zusätzlich für den späteren Bau der nativen Wayland-GUI (ab Milestone M5):
 
 - [Architektur- und Umsetzungsplan (`docs/PLAN.md`)](docs/PLAN.md) – Technische Architektur, Datenfluss, `ffmpeg`-Filter-Graph-Konzept, Gemini-Integration, Sicherheits- & Teststrategie sowie Komplexitäts-Gates.
 - [Milestones, Roadmap und Abhängigkeiten (`docs/ROADMAP.md`)](docs/ROADMAP.md) – Übersicht der 5 Milestones (M1–M5), der 14 Folgetickets (T1–T14), Muss-/Sollte-Abhängigkeitsgraph und empfohlene Abarbeitungsreihenfolge.
+
+## Entwicklung & Qualitätsprüfung
+
+Alle Checks aus `.github/workflows/ci.yml` lassen sich lokal ausführen:
+
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings -D clippy::cognitive_complexity
+lizard -l rust -C 10 crates/
+cargo llvm-cov --package merge-tracks-core
+```
+
+*(Hinweis: `crates/merge-tracks-gui` ist im Basis-Build ein Minimal-Stub ohne `libgtk-4-dev`-Abhängigkeit; die native GTK4/Libadwaita/Relm4-Oberfläche folgt ab Milestone **M5** / Issue #13.)*
