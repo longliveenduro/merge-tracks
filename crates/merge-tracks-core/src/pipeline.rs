@@ -311,7 +311,7 @@ pub enum PipelineError {
 
     /// `--auto`-Export wegen unsicherer (`Confidence::Low`) Splits gestoppt.
     #[error(
-        "Automatischer Export (--auto) abgebrochen: {count} unsichere(r) Schnittpunkt(e) mit Confidence::Low gefunden.\n{}\nBitte Plan mit --export-plan speichern, prüfen/anpassen und per --from-plan exportieren (interaktiver Review-Modus folgt in Issue #12).",
+        "Automatischer Export (--auto) abgebrochen: {count} unsichere(r) Schnittpunkt(e) mit Confidence::Low gefunden.\n{}\nBitte ohne --auto im interaktiven Review prüfen/anpassen oder den Plan mit --export-plan speichern und per --from-plan --review öffnen.",
         format_low_confidence_details(.details)
     )]
     LowConfidenceSplitsBlocked {
@@ -1485,7 +1485,8 @@ mod tests {
             PipelineError::LowConfidenceSplitsBlocked { count: 1, .. }
         ));
         assert!(err.to_string().contains("--export-plan"));
-        assert!(err.to_string().contains("#12"));
+        assert!(err.to_string().contains("--from-plan --review"));
+        assert!(err.to_string().contains("interaktiven Review"));
 
         let mut invalid_and_low = sample_plan(Confidence::Low);
         invalid_and_low.internal_splits[0].pause_duration_sec = 99.0;

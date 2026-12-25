@@ -3,66 +3,129 @@
 mod args;
 mod logging;
 mod output;
+mod review;
 
+use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use merge_tracks_core::{
-    AnalyzeRequest, Config, ConfigOverrides, ExportOptions, GeminiAnalyzer, LlmAnalyzer,
-    LlmOverrides, MergePlan, RunExportRequest, SplitValidationMode, TranscriptInput,
-    UserConfigSource, analyze_with_config, export_validated_plan, load_merge_plan,
+    AnalyzeRequest, Config, ConfigOverrides, ExportOptions, FfmpegCommandSpec, GeminiAnalyzer,
+    LlmAnalyzer, LlmOverrides, MergePlan, PipelineWarning, RunExportRequest, SplitValidationMode,
+    TranscriptInput, UserConfigSource, analyze_with_config, export_validated_plan, load_merge_plan,
     load_pipeline_config, prepare_plan_export, save_merge_plan,
 };
 
 use args::Cli;
 use output::{ProgressPrinter, SummaryContext, format_plan_summary};
+use review::{
+    EditorRunner, ReviewDecision, ReviewSessionInput, SystemEditorRunner, ValidatedPlanState,
+    ValidationContext, ensure_interactive_stdin, format_review_summary, run_review_session,
+    should_use_color,
+};
+
+/// Gebündelte Ein-/Ausgabekanäle für den testbaren CLI-Ablauf.
+pub struct CliIo<'a, R, W1, W2> {
+    /// Eingabestream für interaktive Review-Rückfragen.
+    pub reader: &'a mut R,
+    /// Standardausgabe für Zusammenfassung, Befehle und Hinweise.
+    pub stdout: &'a mut W1,
+    /// Fehlerausgabe für Logs und Fortschritt.
+    pub stderr: &'a mut W2,
+    /// Gibt an, ob `stdin` mit einem interaktiven Terminal verbunden ist.
+    pub stdin_is_tty: bool,
+    /// Gibt an, ob `stdout` mit einem interaktiven Terminal verbunden ist.
+    pub stdout_is_tty: bool,
+    /// Austauschbarer Editor-Runner für den `[e]`-Menüpunkt im Review.
+    pub editor: &'a mut dyn EditorRunner,
+}
+
+impl<R, W1, W2> fmt::Debug for CliIo<'_, R, W1, W2> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliIo")
+            .field("stdin_is_tty", &self.stdin_is_tty)
+            .field("stdout_is_tty", &self.stdout_is_tty)
+            .field("editor", &self.editor)
+            .finish_non_exhaustive()
+    }
+}
+
+struct ReviewDispatch<'a> {
+    initial_state: ValidatedPlanState,
+    default_output_dir: &'a Path,
+    config: Config,
+    warnings: &'a [PipelineWarning],
+    llm_notes: &'a [String],
+    transcript_label: Option<&'a str>,
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     logging::init_tracing(cli.verbose);
-    let mut stdout = io::stdout();
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let stdin_is_tty = stdin.is_terminal();
+    let stdout_is_tty = stdout.is_terminal();
+    let mut reader = stdin.lock();
+    let mut stdout_lock = stdout.lock();
     let mut stderr = io::stderr();
-    run_cli_with_analyzer(
-        &cli,
-        None,
-        UserConfigSource::SystemDefault,
-        &mut stdout,
-        &mut stderr,
-    )
-    .await
+    let mut editor = SystemEditorRunner;
+    let mut cli_io = CliIo {
+        reader: &mut reader,
+        stdout: &mut stdout_lock,
+        stderr: &mut stderr,
+        stdin_is_tty,
+        stdout_is_tty,
+        editor: &mut editor,
+    };
+    run_cli_with_io(&cli, None, UserConfigSource::SystemDefault, &mut cli_io).await
 }
 
 /// Führt den CLI-Workflow testbar mit optionalem [`LlmAnalyzer`] und Custom-Streams aus.
-pub async fn run_cli_with_analyzer<W1, W2>(
+pub async fn run_cli_with_io<R, W1, W2>(
     cli: &Cli,
     analyzer: Option<&dyn LlmAnalyzer>,
     user_config: UserConfigSource,
-    stdout: &mut W1,
-    stderr: &mut W2,
+    io: &mut CliIo<'_, R, W1, W2>,
 ) -> Result<()>
 where
+    R: BufRead,
     W1: Write,
     W2: Write,
 {
     let export_options = ExportOptions::default().with_overwrite(cli.overwrite);
     if let Some(plan_path) = &cli.from_plan {
-        return run_from_plan(cli, plan_path, export_options, stdout, stderr).await;
+        return run_from_plan(cli, plan_path, user_config, export_options, io).await;
     }
-    run_analysis(cli, analyzer, user_config, export_options, stdout, stderr).await
+    let ctx = AnalysisRunCtx {
+        cli,
+        injected_analyzer: analyzer,
+        user_config,
+        export_options,
+    };
+    run_analysis(ctx, io).await
 }
 
-async fn run_from_plan<W1, W2>(
+struct AnalysisRunCtx<'a> {
+    cli: &'a Cli,
+    injected_analyzer: Option<&'a dyn LlmAnalyzer>,
+    user_config: UserConfigSource,
+    export_options: ExportOptions,
+}
+
+async fn run_from_plan<R, W1, W2>(
     cli: &Cli,
     plan_path: &Path,
+    user_config: UserConfigSource,
     export_options: ExportOptions,
-    stdout: &mut W1,
-    stderr: &mut W2,
+    io: &mut CliIo<'_, R, W1, W2>,
 ) -> Result<()>
 where
+    R: BufRead,
     W1: Write,
     W2: Write,
 {
@@ -70,76 +133,112 @@ where
     let default_dir = resolve_plan_default_dir(cli.dir.as_deref(), plan_path);
     let (output_path, command_spec) =
         prepare_plan_export(&plan, &default_dir, cli.output.as_deref(), &export_options)?;
-
-    write_summary_and_maybe_export(
-        cli.export_plan.as_deref(),
-        &SummaryContext {
-            plan: &plan,
-            output_path: &output_path,
-            command_spec: &command_spec,
-            warnings: &[],
-            llm_notes: &[],
-            transcript_label: None,
-        },
-        stdout,
-    )?;
-
+    let state = make_initial_state(plan, output_path, command_spec);
     if cli.dry_run {
-        return write_dry_run_notice(stdout);
+        return finish_from_plan_dry_run(cli.export_plan.as_deref(), &state, io.stdout);
     }
+    if cli.review {
+        return run_from_plan_review(cli, state, &default_dir, user_config, export_options, io)
+            .await;
+    }
+    finish_from_plan_direct(cli.export_plan.as_deref(), state, export_options, io).await
+}
 
+fn finish_from_plan_dry_run<W: Write>(
+    export_path: Option<&Path>,
+    state: &ValidatedPlanState,
+    stdout: &mut W,
+) -> Result<()> {
+    write_summary_and_maybe_export(export_path, &plain_plan_summary(state), stdout)?;
+    write_dry_run_notice(stdout)
+}
+
+async fn run_from_plan_review<R, W1, W2>(
+    cli: &Cli,
+    state: ValidatedPlanState,
+    default_dir: &Path,
+    user_config: UserConfigSource,
+    export_options: ExportOptions,
+    io: &mut CliIo<'_, R, W1, W2>,
+) -> Result<()>
+where
+    R: BufRead,
+    W1: Write,
+    W2: Write,
+{
+    let config = load_pipeline_config(Some(default_dir), &user_config, ConfigOverrides::default())?;
+    let dispatch = ReviewDispatch {
+        initial_state: state,
+        default_output_dir: default_dir,
+        config,
+        warnings: &[],
+        llm_notes: &[],
+        transcript_label: None,
+    };
+    run_interactive_review_and_export(cli, dispatch, export_options, io).await
+}
+
+async fn finish_from_plan_direct<R, W1, W2>(
+    export_path: Option<&Path>,
+    state: ValidatedPlanState,
+    export_options: ExportOptions,
+    io: &mut CliIo<'_, R, W1, W2>,
+) -> Result<()>
+where
+    R: BufRead,
+    W1: Write,
+    W2: Write,
+{
+    write_summary_and_maybe_export(export_path, &plain_plan_summary(&state), io.stdout)?;
     let export_req = RunExportRequest {
-        plan,
-        output_path,
+        plan: state.plan,
+        output_path: state.output_path,
         config: Config::default(),
         export_options,
         split_validation_mode: SplitValidationMode::AllowLowConfidence,
     };
-    execute_export(&export_req, stdout, stderr).await
+    execute_export(&export_req, io.stdout, io.stderr).await
 }
 
-async fn run_analysis<W1, W2>(
-    cli: &Cli,
-    injected_analyzer: Option<&dyn LlmAnalyzer>,
-    user_config: UserConfigSource,
-    export_options: ExportOptions,
-    stdout: &mut W1,
-    stderr: &mut W2,
+fn plain_plan_summary(state: &ValidatedPlanState) -> SummaryContext<'_> {
+    SummaryContext {
+        plan: &state.plan,
+        output_path: &state.output_path,
+        command_spec: &state.command_spec,
+        warnings: &[],
+        llm_notes: &[],
+        transcript_label: None,
+    }
+}
+
+async fn run_analysis<R, W1, W2>(
+    ctx: AnalysisRunCtx<'_>,
+    io: &mut CliIo<'_, R, W1, W2>,
 ) -> Result<()>
 where
+    R: BufRead,
     W1: Write,
     W2: Write,
 {
-    let audio_dir = cli
+    let audio_dir = ctx
+        .cli
         .dir
         .clone()
         .context("Argument --dir ist im Analyse-Modus erforderlich")?;
-    let overrides = build_config_overrides(cli)?;
-    let config = load_pipeline_config(Some(&audio_dir), &user_config, overrides.clone())?;
-    let owned_gemini = init_gemini_if_needed(injected_analyzer, &config)?;
-    let active_analyzer = select_analyzer(injected_analyzer, owned_gemini.as_ref());
+    let overrides = build_config_overrides(ctx.cli)?;
+    let config = load_pipeline_config(Some(&audio_dir), &ctx.user_config, overrides.clone())?;
+    let owned_gemini = init_gemini_if_needed(ctx.injected_analyzer, &config)?;
+    let active_analyzer = select_analyzer(ctx.injected_analyzer, owned_gemini.as_ref());
 
     let request = build_analyze_request(
-        cli,
-        audio_dir,
+        ctx.cli,
+        audio_dir.clone(),
         overrides,
-        user_config,
-        export_options.clone(),
+        ctx.user_config,
+        ctx.export_options.clone(),
     );
-    let outcome = run_analysis_with_progress(config, &request, active_analyzer, stderr).await?;
-    write_summary_and_maybe_export(
-        cli.export_plan.as_deref(),
-        &SummaryContext {
-            plan: &outcome.plan,
-            output_path: &outcome.output_path,
-            command_spec: &outcome.command_spec,
-            warnings: &outcome.warnings,
-            llm_notes: &outcome.llm_notes,
-            transcript_label: outcome.transcript_source_label.as_deref(),
-        },
-        stdout,
-    )?;
-    dispatch_analysis_mode(cli, outcome, export_options, stdout, stderr).await
+    let outcome = run_analysis_with_progress(config, &request, active_analyzer, io.stderr).await?;
+    dispatch_analysis_mode(ctx.cli, &audio_dir, outcome, ctx.export_options, io).await
 }
 
 fn init_gemini_if_needed(
@@ -192,35 +291,165 @@ fn write_dry_run_notice<W: Write>(stdout: &mut W) -> Result<()> {
     Ok(())
 }
 
-async fn dispatch_analysis_mode<W1, W2>(
+async fn dispatch_analysis_mode<R, W1, W2>(
     cli: &Cli,
+    audio_dir: &Path,
     outcome: merge_tracks_core::AnalysisOutcome,
     export_options: ExportOptions,
-    stdout: &mut W1,
-    stderr: &mut W2,
+    io: &mut CliIo<'_, R, W1, W2>,
 ) -> Result<()>
 where
+    R: BufRead,
     W1: Write,
     W2: Write,
 {
-    if cli.dry_run {
-        return write_dry_run_notice(stdout);
-    }
-    if !cli.auto {
-        writeln!(
-            stdout,
-            "Hinweis: Kein Audio-Export gestartet. Verwende --auto für den direkten Export oder --export-plan / --from-plan zur vorherigen Prüfung (interaktiver Review-Modus folgt in Issue #12)."
+    if cli.dry_run || cli.auto {
+        write_summary_and_maybe_export(
+            cli.export_plan.as_deref(),
+            &SummaryContext {
+                plan: &outcome.plan,
+                output_path: &outcome.output_path,
+                command_spec: &outcome.command_spec,
+                warnings: &outcome.warnings,
+                llm_notes: &outcome.llm_notes,
+                transcript_label: outcome.transcript_source_label.as_deref(),
+            },
+            io.stdout,
         )?;
+        if cli.dry_run {
+            return write_dry_run_notice(io.stdout);
+        }
+        let export_req = RunExportRequest {
+            plan: outcome.plan,
+            output_path: outcome.output_path,
+            config: outcome.config,
+            export_options,
+            split_validation_mode: SplitValidationMode::RejectLowConfidence,
+        };
+        return execute_export(&export_req, io.stdout, io.stderr).await;
+    }
+
+    let dispatch = ReviewDispatch {
+        initial_state: make_initial_state(outcome.plan, outcome.output_path, outcome.command_spec),
+        default_output_dir: audio_dir,
+        config: outcome.config,
+        warnings: &outcome.warnings,
+        llm_notes: &outcome.llm_notes,
+        transcript_label: outcome.transcript_source_label.as_deref(),
+    };
+    run_interactive_review_and_export(cli, dispatch, export_options, io).await
+}
+
+fn make_initial_state(
+    plan: MergePlan,
+    output_path: PathBuf,
+    command_spec: FfmpegCommandSpec,
+) -> ValidatedPlanState {
+    ValidatedPlanState {
+        plan,
+        output_path,
+        command_spec,
+        sanitization_notice: None,
+    }
+}
+
+async fn run_interactive_review_and_export<R, W1, W2>(
+    cli: &Cli,
+    dispatch: ReviewDispatch<'_>,
+    export_options: ExportOptions,
+    io: &mut CliIo<'_, R, W1, W2>,
+) -> Result<()>
+where
+    R: BufRead,
+    W1: Write,
+    W2: Write,
+{
+    let use_color = should_use_color(io.stdout_is_tty);
+    print_initial_review_and_save(cli.export_plan.as_deref(), &dispatch, use_color, io.stdout)?;
+    ensure_interactive_stdin(io.stdin_is_tty)?;
+
+    let initial_snapshot = dispatch.initial_state.plan.clone();
+    let ReviewDispatch {
+        initial_state,
+        default_output_dir,
+        config,
+        warnings,
+        llm_notes,
+        transcript_label,
+    } = dispatch;
+    let session_input = ReviewSessionInput {
+        initial_state,
+        validation: ValidationContext {
+            default_output_dir,
+            output_override: cli.output.as_deref(),
+            config: &config,
+            export_options: &export_options,
+        },
+        warnings,
+        llm_notes,
+        transcript_label,
+        use_color,
+    };
+    let decision = run_review_session(session_input, io.reader, io.stdout, io.editor)?;
+    finalize_reviewed_export(
+        cli.export_plan.as_deref(),
+        decision,
+        &initial_snapshot,
+        config,
+        export_options,
+        io,
+    )
+    .await
+}
+
+fn print_initial_review_and_save<W: Write>(
+    export_path: Option<&Path>,
+    dispatch: &ReviewDispatch<'_>,
+    use_color: bool,
+    stdout: &mut W,
+) -> Result<()> {
+    let summary = format_review_summary(
+        &SummaryContext {
+            plan: &dispatch.initial_state.plan,
+            output_path: &dispatch.initial_state.output_path,
+            command_spec: &dispatch.initial_state.command_spec,
+            warnings: dispatch.warnings,
+            llm_notes: dispatch.llm_notes,
+            transcript_label: dispatch.transcript_label,
+        },
+        use_color,
+    );
+    writeln!(stdout, "{summary}")?;
+    maybe_export_plan(export_path, &dispatch.initial_state.plan, stdout)
+}
+
+async fn finalize_reviewed_export<R, W1, W2>(
+    export_path: Option<&Path>,
+    decision: ReviewDecision,
+    initial_snapshot: &MergePlan,
+    config: Config,
+    export_options: ExportOptions,
+    io: &mut CliIo<'_, R, W1, W2>,
+) -> Result<()>
+where
+    R: BufRead,
+    W1: Write,
+    W2: Write,
+{
+    let ReviewDecision::Export(final_state) = decision else {
         return Ok(());
+    };
+    if &final_state.plan != initial_snapshot {
+        maybe_export_plan(export_path, &final_state.plan, io.stdout)?;
     }
     let export_req = RunExportRequest {
-        plan: outcome.plan,
-        output_path: outcome.output_path,
-        config: outcome.config,
+        plan: final_state.plan,
+        output_path: final_state.output_path,
+        config,
         export_options,
-        split_validation_mode: SplitValidationMode::RejectLowConfidence,
+        split_validation_mode: SplitValidationMode::AllowLowConfidence,
     };
-    execute_export(&export_req, stdout, stderr).await
+    execute_export(&export_req, io.stdout, io.stderr).await
 }
 
 async fn execute_export<W1, W2>(
@@ -318,8 +547,26 @@ fn resolve_plan_default_dir(cli_dir: Option<&Path>, plan_path: &Path) -> PathBuf
 mod tests {
     use super::*;
     use merge_tracks_core::{MockLlmAnalyzer, RawMergeSuggestion, SuggestedMetadata};
+    use std::io::Cursor;
     use std::process::Stdio;
     use tokio::process::Command;
+
+    #[derive(Debug)]
+    struct MockEditor {
+        new_title: Option<String>,
+    }
+
+    impl EditorRunner for MockEditor {
+        fn edit_file(&mut self, path: &Path) -> Result<()> {
+            if let Some(title) = &self.new_title {
+                let raw = fs::read_to_string(path)?;
+                let mut plan = MergePlan::from_toml_str(&raw)?;
+                plan.metadata.title = title.clone();
+                fs::write(path, plan.to_toml_pretty()?)?;
+            }
+            Ok(())
+        }
+    }
 
     async fn create_synthetic_dir(dir: &Path) {
         let track1 = dir.join("track1.mp3");
@@ -348,11 +595,20 @@ mod tests {
         assert!(output.status.success(), "ffmpeg failed");
     }
 
+    fn count_mp3_files(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("mp3"))
+            .count()
+    }
+
     #[tokio::test]
-    async fn dry_run_and_default_preview_do_not_write_audio_output() {
+    async fn dry_run_skips_review_and_default_non_tty_reports_clear_hint() {
         let dir = tempfile::tempdir().expect("tempdir");
         create_synthetic_dir(dir.path()).await;
         let transcript = dir.path().join("book.txt");
+        let plan_path = dir.path().join("preview-plan.json");
         fs::write(&transcript, "Vorwort\nHallo.\n\nKapitel 1\nText.\n").expect("write transcript");
         let mock = MockLlmAnalyzer::deterministic();
 
@@ -364,48 +620,199 @@ mod tests {
             transcript.to_str().expect("utf-8"),
             "--dry-run",
         ]);
+        let mut reader = Cursor::new(b"");
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        run_cli_with_analyzer(
+        let mut editor = MockEditor { new_title: None };
+        let mut cli_io = CliIo {
+            reader: &mut reader,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            editor: &mut editor,
+        };
+        run_cli_with_io(
             &dry_cli,
             Some(&mock),
             UserConfigSource::Disabled,
-            &mut stdout,
-            &mut stderr,
+            &mut cli_io,
         )
         .await
         .expect("dry-run should succeed");
         let out_str = String::from_utf8(stdout).expect("utf-8 stdout");
         assert!(out_str.contains("FFmpeg-Befehl:"));
         assert!(out_str.contains("Dry-Run abgeschlossen"));
-        let mp3_count = fs::read_dir(dir.path())
-            .expect("read_dir")
-            .filter_map(Result::ok)
-            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("mp3"))
-            .count();
-        assert_eq!(mp3_count, 1);
+        assert_eq!(count_mp3_files(dir.path()), 1);
 
-        let preview_cli = Cli::parse_from([
+        let review_cli = Cli::parse_from([
             "merge-tracks",
             "--dir",
             dir.path().to_str().expect("utf-8"),
             "--transcript-file",
             transcript.to_str().expect("utf-8"),
+            "--export-plan",
+            plan_path.to_str().expect("utf-8"),
         ]);
+        let mut reader2 = Cursor::new(b"");
         let mut stdout2 = Vec::new();
         let mut stderr2 = Vec::new();
-        run_cli_with_analyzer(
-            &preview_cli,
+        let mut cli_io2 = CliIo {
+            reader: &mut reader2,
+            stdout: &mut stdout2,
+            stderr: &mut stderr2,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            editor: &mut editor,
+        };
+        let err = run_cli_with_io(
+            &review_cli,
             Some(&mock),
             UserConfigSource::Disabled,
-            &mut stdout2,
-            &mut stderr2,
+            &mut cli_io2,
         )
         .await
-        .expect("default preview should succeed");
-        let out2 = String::from_utf8(stdout2).expect("utf-8");
-        assert!(out2.contains("--auto"));
-        assert!(out2.contains("#12"));
+        .expect_err("non-tty review must fail with hint");
+        assert!(err.to_string().contains("--auto"));
+        assert!(err.to_string().contains("--dry-run"));
+        assert!(plan_path.is_file(), "plan saved before non-tty abort");
+        assert_eq!(count_mp3_files(dir.path()), 1);
+    }
+
+    #[tokio::test]
+    async fn interactive_analysis_edits_metadata_exports_and_supports_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        create_synthetic_dir(dir.path()).await;
+        let out_file = dir.path().join("reviewed.mp3");
+        let plan_path = dir.path().join("reviewed-plan.json");
+        let mock = MockLlmAnalyzer::deterministic();
+
+        let cli = Cli::parse_from([
+            "merge-tracks",
+            "--dir",
+            dir.path().to_str().expect("utf-8"),
+            "--output",
+            out_file.to_str().expect("utf-8"),
+            "--export-plan",
+            plan_path.to_str().expect("utf-8"),
+        ]);
+        let mut reader = Cursor::new(b"p\n3\nGepruefter Titel\n\n\n\n\n\n\nz\nj\n");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut editor = MockEditor { new_title: None };
+        let mut cli_io = CliIo {
+            reader: &mut reader,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stdin_is_tty: true,
+            stdout_is_tty: false,
+            editor: &mut editor,
+        };
+        run_cli_with_io(&cli, Some(&mock), UserConfigSource::Disabled, &mut cli_io)
+            .await
+            .expect("interactive export should succeed");
+        assert!(out_file.is_file());
+        let saved = load_merge_plan(&plan_path).expect("saved plan updated");
+        assert_eq!(saved.metadata.title, "Gepruefter Titel");
+
+        let canceled_out = dir.path().join("canceled.mp3");
+        let cancel_cli = Cli::parse_from([
+            "merge-tracks",
+            "--dir",
+            dir.path().to_str().expect("utf-8"),
+            "--output",
+            canceled_out.to_str().expect("utf-8"),
+        ]);
+        let mut reader2 = Cursor::new(b"a\n");
+        let mut stdout2 = Vec::new();
+        let mut stderr2 = Vec::new();
+        let mut cli_io2 = CliIo {
+            reader: &mut reader2,
+            stdout: &mut stdout2,
+            stderr: &mut stderr2,
+            stdin_is_tty: true,
+            stdout_is_tty: false,
+            editor: &mut editor,
+        };
+        run_cli_with_io(
+            &cancel_cli,
+            Some(&mock),
+            UserConfigSource::Disabled,
+            &mut cli_io2,
+        )
+        .await
+        .expect("cancel returns ok");
+        assert!(!canceled_out.exists());
+    }
+
+    async fn run_test_cli(
+        cli: &Cli,
+        analyzer: Option<&dyn LlmAnalyzer>,
+        input_bytes: &[u8],
+        stdin_is_tty: bool,
+        editor: &mut MockEditor,
+    ) -> Result<(String, String)> {
+        let mut reader = Cursor::new(input_bytes);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut cli_io = CliIo {
+            reader: &mut reader,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stdin_is_tty,
+            stdout_is_tty: false,
+            editor,
+        };
+        run_cli_with_io(cli, analyzer, UserConfigSource::Disabled, &mut cli_io).await?;
+        Ok((
+            String::from_utf8(stdout).expect("utf-8 stdout"),
+            String::from_utf8(stderr).expect("utf-8 stderr"),
+        ))
+    }
+
+    #[tokio::test]
+    async fn from_plan_review_supports_editor_and_blocks_non_tty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        create_synthetic_dir(dir.path()).await;
+        let plan_path = dir.path().join("input.json");
+        let out_file = dir.path().join("from-review.mp3");
+        let mock = MockLlmAnalyzer::deterministic();
+
+        let export_plan_cli = Cli::parse_from([
+            "merge-tracks",
+            "--dir",
+            dir.path().to_str().expect("utf-8"),
+            "--dry-run",
+            "--export-plan",
+            plan_path.to_str().expect("utf-8"),
+        ]);
+        let mut noop_editor = MockEditor { new_title: None };
+        run_test_cli(&export_plan_cli, Some(&mock), b"", false, &mut noop_editor)
+            .await
+            .expect("create plan via dry-run");
+
+        let review_cli = Cli::parse_from([
+            "merge-tracks",
+            "--from-plan",
+            plan_path.to_str().expect("utf-8"),
+            "--review",
+            "--output",
+            out_file.to_str().expect("utf-8"),
+        ]);
+        let err = run_test_cli(&review_cli, None, b"", false, &mut noop_editor)
+            .await
+            .expect_err("non-tty --from-plan --review must fail");
+        assert!(err.to_string().contains("--auto"));
+        assert!(!out_file.exists());
+
+        let mut editing = MockEditor {
+            new_title: Some("Edited In Review".to_owned()),
+        };
+        let (out_tty, _) = run_test_cli(&review_cli, None, b"e\n\nj\n", true, &mut editing)
+            .await
+            .expect("interactive --from-plan --review should succeed");
+        assert!(out_file.is_file());
+        assert!(out_tty.contains("Edited In Review"));
     }
 
     #[tokio::test]
@@ -441,17 +848,21 @@ mod tests {
             "--export-plan",
             plan_path.to_str().expect("utf-8"),
         ]);
+        let mut reader = Cursor::new(b"");
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let err = run_cli_with_analyzer(
-            &cli,
-            Some(&mock),
-            UserConfigSource::Disabled,
-            &mut stdout,
-            &mut stderr,
-        )
-        .await
-        .expect_err("low confidence must block --auto");
+        let mut editor = MockEditor { new_title: None };
+        let mut cli_io = CliIo {
+            reader: &mut reader,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            editor: &mut editor,
+        };
+        let err = run_cli_with_io(&cli, Some(&mock), UserConfigSource::Disabled, &mut cli_io)
+            .await
+            .expect_err("low confidence must block --auto");
         assert!(err.to_string().contains("Confidence::Low"));
         assert!(plan_path.is_file(), "plan must be exported before abort");
         assert!(!dir.path().join("exported.mp3").exists());
@@ -485,17 +896,21 @@ mod tests {
             plan_path.to_str().expect("utf-8"),
             "--auto",
         ]);
+        let mut reader = Cursor::new(b"");
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        run_cli_with_analyzer(
-            &cli,
-            Some(&mock),
-            UserConfigSource::Disabled,
-            &mut stdout,
-            &mut stderr,
-        )
-        .await
-        .expect("auto export should succeed");
+        let mut editor = MockEditor { new_title: None };
+        let mut cli_io = CliIo {
+            reader: &mut reader,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            editor: &mut editor,
+        };
+        run_cli_with_io(&cli, Some(&mock), UserConfigSource::Disabled, &mut cli_io)
+            .await
+            .expect("auto export should succeed");
 
         assert!(out_file.is_file());
         assert!(plan_path.is_file());
