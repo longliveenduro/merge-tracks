@@ -14,6 +14,12 @@ pub const MP3_EXTENSION: &str = ".mp3";
 
 const FORBIDDEN_FILENAME_CHARS: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 
+const TYPOGRAPHIC_DASHES: &[char] = &['\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2212}'];
+
+pub(crate) fn is_typographic_dash(ch: char) -> bool {
+    TYPOGRAPHIC_DASHES.contains(&ch)
+}
+
 const RESERVED_WINDOWS_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -141,11 +147,14 @@ fn map_stem_chars(input: &str) -> String {
 }
 
 fn push_sanitized_char(out: &mut String, ch: char) {
-    match ch {
-        ':' => out.push_str(" - "),
-        '/' | '\\' => out.push('-'),
-        '<' | '>' | '"' | '|' | '?' | '*' => out.push(' '),
-        other => out.push(other),
+    if ch == ':' {
+        out.push_str(" - ");
+    } else if ch == '/' || ch == '\\' || is_typographic_dash(ch) {
+        out.push('-');
+    } else if FORBIDDEN_FILENAME_CHARS.contains(&ch) {
+        out.push(' ');
+    } else {
+        out.push(ch);
     }
 }
 
@@ -286,6 +295,31 @@ mod tests {
         assert_eq!(
             sanitize_filename("  Kapitel   58  ").expect("general"),
             "Kapitel 58"
+        );
+    }
+
+    #[test]
+    fn normalizes_typographic_dashes_in_filenames() {
+        assert_eq!(
+            sanitize_mp3_filename("Der Antichrist – Fluch auf das Christenthum — Kapitel 59.mp3")
+                .expect("en and em dash"),
+            "Der Antichrist - Fluch auf das Christenthum - Kapitel 59.mp3"
+        );
+        assert_eq!(
+            sanitize_mp3_filename("2020–2025 − Test.mp3").expect("en dash and minus"),
+            "2020-2025 - Test.mp3"
+        );
+        assert_eq!(
+            sanitize_mp3_filename("Der Antichrist –– Fluch.mp3").expect("double en dash"),
+            "Der Antichrist - Fluch.mp3"
+        );
+        assert_eq!(
+            sanitize_mp3_filename("–Kapitel 1—.mp3").expect("edge dashes"),
+            "Kapitel 1.mp3"
+        );
+        assert_eq!(
+            sanitize_mp3_filename("–––"),
+            Err(SanitizeError::EmptyFilename)
         );
     }
 

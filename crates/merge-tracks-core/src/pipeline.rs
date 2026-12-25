@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 use crate::audio::{AudioError, AudioFormatReport, AudioTools};
-use crate::config::{Config, ConfigError, ConfigOverrides, PromptContext};
+use crate::config::{Config, ConfigError, ConfigOverrides, MetadataDefaults, PromptContext};
 use crate::discovery::{DiscoveryError, DiscoveryResult, discover_directory};
 use crate::ffmpeg::{
     ExportOptions, ExportProgress, ExportResult, FfmpegCommandSpec, FfmpegError,
@@ -25,7 +25,9 @@ use crate::llm::{
     format_silence_candidates_for_prompt, format_track_list_for_prompt,
 };
 use crate::model::{AudioMetadata, EncodingProfile, MergePlan, ModelError, TrackInfo};
-use crate::sanitize::{SanitizeError, safe_output_path, sanitize_mp3_filename};
+use crate::sanitize::{
+    SanitizeError, is_typographic_dash, safe_output_path, sanitize_mp3_filename,
+};
 use crate::snapper::{
     PlanValidationIssue, RejectedSplit, SnapResult, SnapperConfig, SnapperError,
     SplitValidationMode, apply_to_merge_plan, validate_merge_plan_splits,
@@ -864,7 +866,7 @@ where
             analyzer.provider_name()
         ),
     );
-    let transcript_excerpt = input.matched_section.map(ChapterSection::full_text);
+    let transcript_excerpt = format_transcript_excerpt(input.transcript_doc, input.matched_section);
     let transcript_label = input
         .transcript_doc
         .map(transcript_source_label)
@@ -1010,7 +1012,13 @@ fn resolve_audio_metadata(
         matched_section,
     );
     apply_metadata_fallbacks(&mut metadata, transcript_doc, chapter);
-    metadata.output_filename = resolve_output_filename(&metadata, chapter)?;
+    metadata.output_filename = resolve_output_filename(
+        &metadata,
+        &config.metadata_defaults,
+        transcript_doc,
+        chapter,
+        matched_section,
+    )?;
     Ok(metadata)
 }
 
@@ -1078,18 +1086,129 @@ fn format_default_description(album: &str, title: &str) -> String {
     }
 }
 
+fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn resolve_transcript_book_title<'a>(
+    transcript_doc: Option<&'a TranscriptDocument>,
+    matched_section: Option<&'a ChapterSection>,
+) -> Option<&'a str> {
+    matched_section
+        .and_then(|section| non_empty_trimmed(section.entry.book_title.as_deref()))
+        .or_else(|| transcript_doc.and_then(|doc| non_empty_trimmed(doc.book_title.as_deref())))
+}
+
+fn format_transcript_excerpt(
+    transcript_doc: Option<&TranscriptDocument>,
+    matched_section: Option<&ChapterSection>,
+) -> Option<String> {
+    let section = matched_section?;
+    let text = section.full_text();
+    let Some(book_title) = resolve_transcript_book_title(transcript_doc, Some(section)) else {
+        return Some(text);
+    };
+    if text.starts_with(book_title) {
+        Some(text)
+    } else {
+        Some(format!("{book_title}\n{text}"))
+    }
+}
+
+fn resolve_filename_book_title<'a>(
+    metadata: &'a AudioMetadata,
+    defaults: &'a MetadataDefaults,
+    transcript_doc: Option<&'a TranscriptDocument>,
+    chapter: &'a ChapterIdentification,
+    matched_section: Option<&'a ChapterSection>,
+) -> Option<&'a str> {
+    resolve_transcript_book_title(transcript_doc, matched_section)
+        .or_else(|| non_empty_trimmed(Some(defaults.album.as_str())))
+        .or_else(|| non_empty_trimmed(Some(chapter.book_title.as_str())))
+        .or_else(|| non_empty_trimmed(Some(metadata.album.as_str())))
+}
+
+fn resolve_filename_chapter_title<'a>(
+    metadata: &'a AudioMetadata,
+    chapter: &'a ChapterIdentification,
+    matched_section: Option<&'a ChapterSection>,
+) -> Option<&'a str> {
+    matched_section
+        .and_then(|section| non_empty_trimmed(Some(section.entry.canonical_title.as_str())))
+        .or_else(|| non_empty_trimmed(Some(metadata.title.as_str())))
+        .or_else(|| non_empty_trimmed(Some(chapter.chapter_title.as_str())))
+}
+
+fn is_join_edge_char(ch: char) -> bool {
+    ch.is_whitespace() || ch == '-' || is_typographic_dash(ch)
+}
+
+fn trim_join_edges(value: &str) -> &str {
+    value.trim_matches(is_join_edge_char)
+}
+
+fn normalize_for_prefix_match(text: &str) -> String {
+    let normalized_dashes: String = text
+        .to_lowercase()
+        .chars()
+        .map(|ch| if is_typographic_dash(ch) { '-' } else { ch })
+        .collect();
+    normalized_dashes
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn chapter_has_book_prefix(book: &str, chapter: &str) -> bool {
+    let norm_book = normalize_for_prefix_match(book);
+    if norm_book.is_empty() {
+        return false;
+    }
+    let norm_chapter = normalize_for_prefix_match(chapter);
+    let Some(rest) = norm_chapter.strip_prefix(&norm_book) else {
+        return false;
+    };
+    rest.is_empty() || matches!(rest.chars().next(), Some(' ' | '-' | ':' | '|'))
+}
+
+fn compose_deterministic_filename_stem(
+    book_title: Option<&str>,
+    chapter_title: Option<&str>,
+) -> Option<String> {
+    let book = book_title.map(trim_join_edges).filter(|s| !s.is_empty());
+    let chap = chapter_title.map(trim_join_edges).filter(|s| !s.is_empty());
+    match (book, chap) {
+        (Some(book), Some(chap)) if chapter_has_book_prefix(book, chap) => Some(chap.to_owned()),
+        (Some(book), Some(chap)) => Some(format!("{book} - {chap}")),
+        (Some(book), None) => Some(book.to_owned()),
+        (None, Some(chap)) => Some(chap.to_owned()),
+        (None, None) => None,
+    }
+}
+
 fn resolve_output_filename(
     metadata: &AudioMetadata,
+    defaults: &MetadataDefaults,
+    transcript_doc: Option<&TranscriptDocument>,
     chapter: &ChapterIdentification,
+    matched_section: Option<&ChapterSection>,
 ) -> Result<String, SanitizeError> {
-    let raw = if !metadata.output_filename.trim().is_empty() {
-        metadata.output_filename.clone()
+    let book =
+        resolve_filename_book_title(metadata, defaults, transcript_doc, chapter, matched_section);
+    let chap = resolve_filename_chapter_title(metadata, chapter, matched_section);
+    if let Some(stem) = compose_deterministic_filename_stem(book, chap)
+        && let Ok(filename) = sanitize_mp3_filename(&stem)
+    {
+        return Ok(filename);
+    }
+    let fallback = if !metadata.output_filename.trim().is_empty() {
+        metadata.output_filename.as_str()
     } else if !chapter.output_basename.trim().is_empty() {
-        chapter.output_basename.clone()
+        chapter.output_basename.as_str()
     } else {
-        format_default_description(&metadata.album, &metadata.title)
+        ""
     };
-    sanitize_mp3_filename(&raw)
+    sanitize_mp3_filename(fallback)
 }
 
 fn record_snap_warnings<F>(
@@ -1544,5 +1663,244 @@ mod tests {
         for (stage, label) in expected {
             assert_eq!(stage.to_string(), label);
         }
+    }
+
+    fn make_section(
+        book_title: Option<&str>,
+        heading: &str,
+        canonical_title: &str,
+        body: &str,
+    ) -> ChapterSection {
+        ChapterSection {
+            entry: ChapterEntry {
+                toc_index: 0,
+                kind: ChapterKind::Chapter(59),
+                chapter_number: Some(59),
+                heading: heading.to_owned(),
+                canonical_title: canonical_title.to_owned(),
+                subtitle: None,
+                annotation: None,
+                book_title: book_title.map(str::to_owned),
+                track_number: 60,
+                has_bonus_section: false,
+                bonus_heading: None,
+                alternative_count: 0,
+            },
+            body: body.to_owned(),
+            bonus_heading: None,
+            bonus_text: None,
+            alternatives: Vec::new(),
+        }
+    }
+
+    fn make_doc(book_title: Option<&str>, section: ChapterSection) -> TranscriptDocument {
+        TranscriptDocument {
+            source: TranscriptSource::Inline,
+            book_title: book_title.map(str::to_owned),
+            chapters: vec![section],
+            derived_track_offset: 1,
+            effective_track_offset: 1,
+            removed_prompt_blocks: 0,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_audio_metadata_builds_deterministic_filename_and_preserves_id3_album() {
+        let section = make_section(
+            Some("Der Antichrist - Fluch auf das Christenthum"),
+            "Kapitel 59",
+            "Kapitel 59",
+            "Text.",
+        );
+        let doc = make_doc(
+            Some("Der Antichrist - Fluch auf das Christenthum"),
+            section.clone(),
+        );
+        let chapter = ChapterIdentification {
+            book_title: "Der Antichrist - Fluch auf das Christentum".to_owned(),
+            chapter_number: Some(59),
+            chapter_title: "Kapitel 59".to_owned(),
+            output_basename: "der_antichrist_kapitel_59".to_owned(),
+            matched_toc_index: Some(0),
+            reasoning: String::new(),
+        };
+        let suggested = crate::llm::SuggestedMetadata {
+            title: "Kapitel 59".to_owned(),
+            album: "Der Antichrist – Fluch auf das Christentum".to_owned(),
+            artist: "Friedrich Nietzsche".to_owned(),
+            album_artist: "Friedrich Nietzsche".to_owned(),
+            description: "Beschreibung".to_owned(),
+            track_number: Some(59),
+            output_filename: "der_antichrist_kapitel_59.mp3".to_owned(),
+        };
+
+        let mut cfg = Config::default();
+        cfg.metadata_defaults.album = "Der Antichrist".to_owned();
+        let metadata =
+            resolve_audio_metadata(suggested, &cfg, Some(&doc), &chapter, Some(&section))
+                .expect("resolve metadata");
+
+        assert_eq!(
+            metadata.output_filename,
+            "Der Antichrist - Fluch auf das Christenthum - Kapitel 59.mp3"
+        );
+        assert_eq!(metadata.album, "Der Antichrist – Fluch auf das Christentum");
+    }
+
+    #[test]
+    fn resolve_output_filename_handles_doc_fallback_and_audio_only() {
+        let defaults_empty = MetadataDefaults::default();
+        let defaults_album = MetadataDefaults {
+            album: "Konfiguriertes Album".to_owned(),
+            ..MetadataDefaults::default()
+        };
+
+        // Fallback auf transcript_doc.book_title, wenn section.entry.book_title fehlt (z. B. Vorwort).
+        let preface = make_section(None, "Vorwort", "Vorwort", "Einleitung.");
+        let doc = make_doc(
+            Some("Der Antichrist - Fluch auf das Christenthum"),
+            preface.clone(),
+        );
+        let chapter_empty = ChapterIdentification {
+            book_title: "Falsch".to_owned(),
+            chapter_number: None,
+            chapter_title: "Vorwort".to_owned(),
+            output_basename: "vorwort_snake".to_owned(),
+            matched_toc_index: Some(0),
+            reasoning: String::new(),
+        };
+        let meta = AudioMetadata {
+            title: "Vorwort".to_owned(),
+            output_filename: "vorwort_snake.mp3".to_owned(),
+            ..AudioMetadata::default()
+        };
+        assert_eq!(
+            resolve_output_filename(
+                &meta,
+                &defaults_album,
+                Some(&doc),
+                &chapter_empty,
+                Some(&preface)
+            )
+            .expect("doc fallback"),
+            "Der Antichrist - Fluch auf das Christenthum - Vorwort.mp3"
+        );
+
+        // Audio-Only ohne metadata_defaults.album: nutzt chapter.book_title + metadata.title.
+        let audio_chapter = ChapterIdentification {
+            book_title: "Der Antichrist – Fluch".to_owned(),
+            chapter_number: Some(59),
+            chapter_title: "Kapitel 59".to_owned(),
+            output_basename: "der_antichrist_59".to_owned(),
+            matched_toc_index: None,
+            reasoning: String::new(),
+        };
+        let audio_meta = AudioMetadata {
+            title: "Kapitel 59".to_owned(),
+            output_filename: "der_antichrist_59.mp3".to_owned(),
+            ..AudioMetadata::default()
+        };
+        assert_eq!(
+            resolve_output_filename(&audio_meta, &defaults_empty, None, &audio_chapter, None)
+                .expect("audio-only without default"),
+            "Der Antichrist - Fluch - Kapitel 59.mp3"
+        );
+
+        // Audio-Only mit explizitem metadata_defaults.album.
+        assert_eq!(
+            resolve_output_filename(&audio_meta, &defaults_album, None, &audio_chapter, None)
+                .expect("audio-only with default album"),
+            "Konfiguriertes Album - Kapitel 59.mp3"
+        );
+    }
+
+    #[test]
+    fn resolve_output_filename_deduplicates_prefix_and_uses_fallbacks() {
+        let defaults_empty = MetadataDefaults::default();
+
+        // Vermeidung doppelter Buchtitel-Präfixe, aber kein False-Positive bei Wortanfängen.
+        assert_eq!(
+            compose_deterministic_filename_stem(
+                Some("Der Antichrist"),
+                Some("Der Antichrist – Kapitel 59")
+            )
+            .as_deref(),
+            Some("Der Antichrist – Kapitel 59")
+        );
+        assert_eq!(
+            compose_deterministic_filename_stem(Some("Test"), Some("Testament")).as_deref(),
+            Some("Test - Testament")
+        );
+
+        // Fallback auf output_filename / output_basename, wenn weder Buch- noch Kapiteltitel da ist.
+        let blank_chapter = ChapterIdentification {
+            book_title: "  ".to_owned(),
+            chapter_number: None,
+            chapter_title: "  ".to_owned(),
+            output_basename: "Fallback Basename".to_owned(),
+            matched_toc_index: None,
+            reasoning: String::new(),
+        };
+        let blank_meta = AudioMetadata {
+            output_filename: "Fallback Datei.mp3".to_owned(),
+            ..AudioMetadata::default()
+        };
+        assert_eq!(
+            resolve_output_filename(&blank_meta, &defaults_empty, None, &blank_chapter, None)
+                .expect("output_filename fallback"),
+            "Fallback Datei.mp3"
+        );
+        let blank_meta_no_file = AudioMetadata::default();
+        assert_eq!(
+            resolve_output_filename(
+                &blank_meta_no_file,
+                &defaults_empty,
+                None,
+                &blank_chapter,
+                None
+            )
+            .expect("output_basename fallback"),
+            "Fallback Basename.mp3"
+        );
+    }
+
+    #[test]
+    fn format_transcript_excerpt_prepends_book_title_only_when_missing() {
+        let plain = make_section(
+            Some("Der Antichrist - Fluch auf das Christenthum"),
+            "Kapitel 59",
+            "Kapitel 59",
+            "Inhalt.",
+        );
+        let doc_plain = make_doc(
+            Some("Der Antichrist - Fluch auf das Christenthum"),
+            plain.clone(),
+        );
+        let excerpt_plain =
+            format_transcript_excerpt(Some(&doc_plain), Some(&plain)).expect("plain excerpt");
+        assert!(
+            excerpt_plain.starts_with("Der Antichrist - Fluch auf das Christenthum\nKapitel 59\n")
+        );
+
+        let combined = make_section(
+            Some("Der Antichrist - Fluch auf das Christenthum"),
+            "Der Antichrist - Fluch auf das Christenthum - Kapitel 25",
+            "Kapitel 25",
+            "Inhalt.",
+        );
+        let doc_combined = make_doc(
+            Some("Der Antichrist - Fluch auf das Christenthum"),
+            combined.clone(),
+        );
+        let excerpt_combined = format_transcript_excerpt(Some(&doc_combined), Some(&combined))
+            .expect("combined excerpt");
+        assert_eq!(
+            excerpt_combined
+                .matches("Der Antichrist - Fluch auf das Christenthum")
+                .count(),
+            1
+        );
+        assert_eq!(format_transcript_excerpt(Some(&doc_combined), None), None);
     }
 }
