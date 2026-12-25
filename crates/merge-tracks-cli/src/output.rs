@@ -118,7 +118,7 @@ impl<'a, W: Write> ProgressPrinter<'a, W> {
     }
 }
 
-fn write_cover_line(out: &mut String, plan: &MergePlan) {
+pub(crate) fn write_cover_line(out: &mut String, plan: &MergePlan) {
     match &plan.encoding.cover_path {
         Some(path) => {
             let _ = writeln!(out, "Cover: {}", path.display());
@@ -200,7 +200,7 @@ fn write_split_details(out: &mut String, split: &InternalSplit) {
     }
 }
 
-fn write_metadata_section(out: &mut String, metadata: &AudioMetadata) {
+pub(crate) fn write_metadata_section(out: &mut String, metadata: &AudioMetadata) {
     let _ = writeln!(out, "\nID3v2.3-Metadaten:");
     let _ = writeln!(out, "  title: {}", optional_dash(&metadata.title));
     let _ = writeln!(out, "  album: {}", optional_dash(&metadata.album));
@@ -237,7 +237,7 @@ fn write_notes_and_warnings(out: &mut String, notes: &[String], warnings: &[Pipe
     }
 }
 
-fn format_confidence(confidence: Confidence) -> &'static str {
+pub(crate) fn format_confidence(confidence: Confidence) -> &'static str {
     match confidence {
         Confidence::High => "hoch",
         Confidence::Medium => "mittel",
@@ -245,7 +245,7 @@ fn format_confidence(confidence: Confidence) -> &'static str {
     }
 }
 
-fn optional_dash(value: &str) -> &str {
+pub(crate) fn optional_dash(value: &str) -> &str {
     if value.trim().is_empty() {
         "–"
     } else {

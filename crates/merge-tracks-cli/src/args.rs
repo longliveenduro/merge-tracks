@@ -62,18 +62,22 @@ pub struct Cli {
     pub overwrite: bool,
 
     /// Export ohne Rückfrage direkt starten (bricht bei `Confidence::Low` ab).
-    #[arg(long, conflicts_with = "dry_run")]
+    #[arg(long, conflicts_with_all = ["dry_run", "review"])]
     pub auto: bool,
 
     /// Nur Plan und reproduzierbaren `ffmpeg`-Befehl ausgeben (ohne Audio-Export).
-    #[arg(long, conflicts_with = "auto")]
+    #[arg(long, conflicts_with_all = ["auto", "review"])]
     pub dry_run: bool,
+
+    /// Plan vor dem Export im interaktiven Review prüfen und bearbeiten (Standard bei `--dir`, optional bei `--from-plan`).
+    #[arg(long, conflicts_with_all = ["auto", "dry_run"])]
+    pub review: bool,
 
     /// Erzeugten (oder geladenen) `MergePlan` als JSON/TOML speichern.
     #[arg(long, value_name = "FILE")]
     pub export_plan: Option<PathBuf>,
 
-    /// Gespeicherten `MergePlan` deterministisch ohne LLM-Aufruf exportieren.
+    /// Gespeicherten `MergePlan` deterministisch ohne LLM-Aufruf exportieren (optional mit `--review`).
     #[arg(long, value_name = "FILE")]
     pub from_plan: Option<PathBuf>,
 
@@ -145,10 +149,27 @@ mod tests {
     }
 
     #[test]
+    fn parses_review_flag_for_dir_and_from_plan() {
+        let dir_cli = Cli::try_parse_from(["merge-tracks", "--dir", "audio", "--review"])
+            .expect("valid dir review args");
+        assert!(dir_cli.review);
+        assert!(!dir_cli.auto);
+        assert!(!dir_cli.dry_run);
+
+        let plan_cli =
+            Cli::try_parse_from(["merge-tracks", "--from-plan", "plan.json", "--review"])
+                .expect("valid from-plan review args");
+        assert_eq!(plan_cli.from_plan, Some(PathBuf::from("plan.json")));
+        assert!(plan_cli.review);
+    }
+
+    #[test]
     fn rejects_conflicting_and_incomplete_flags() {
         let cases: &[&[&str]] = &[
             &["merge-tracks"],
             &["merge-tracks", "--dir", "audio", "--auto", "--dry-run"],
+            &["merge-tracks", "--dir", "audio", "--review", "--auto"],
+            &["merge-tracks", "--dir", "audio", "--review", "--dry-run"],
             &[
                 "merge-tracks",
                 "--dir",

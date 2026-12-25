@@ -176,6 +176,7 @@ fn help_lists_all_required_flags() {
         "--overwrite",
         "--auto",
         "--dry-run",
+        "--review",
         "--export-plan",
         "--from-plan",
         "--model",
@@ -274,6 +275,42 @@ fn from_plan_dry_run_and_export_and_overwrite_protection() {
         "stderr: {}",
         stderr_str(&overwritten)
     );
+}
+
+#[test]
+fn from_plan_review_with_non_tty_stdin_reports_clear_hint() {
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let xdg = tmp.path().join("xdg");
+    let audio_dir = tmp.path().join("audio");
+    fs::create_dir_all(&audio_dir).expect("mkdir audio");
+
+    let plan = build_fixture_plan(&audio_dir);
+    let plan_path = tmp.path().join("plan.json");
+    save_merge_plan(&plan, &plan_path).expect("save plan");
+    let output_mp3 = tmp.path().join("reviewed-non-tty.mp3");
+
+    let out = cli_cmd(&home, &xdg)
+        .args([
+            "--from-plan",
+            plan_path.to_str().expect("utf-8"),
+            "--review",
+            "--output",
+            output_mp3.to_str().expect("utf-8"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run --from-plan --review with non-tty stdin");
+    assert!(!out.status.success());
+    let stdout = stdout_str(&out);
+    let stderr = stderr_str(&out);
+    assert!(stdout.contains("Merge-Plan (Review)"));
+    assert!(stdout.contains("ffmpeg"));
+    assert!(stderr.contains("--auto"));
+    assert!(stderr.contains("--dry-run"));
+    assert!(!output_mp3.exists());
 }
 
 #[test]
