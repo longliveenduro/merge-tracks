@@ -17,9 +17,12 @@ authors = ["Chris Wewerka"]
 merge-tracks-core = { path = "crates/merge-tracks-core" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
 thiserror = "2"
-# Weitere Stack-Crates aus docs/PLAN.md §2.1 (z. B. serde, toml, tokio, reqwest,
-# schemars, tracing, async-trait) werden in T2–T8 ergänzt, sobald sie genutzt werden,
+toml = "1"
+# Weitere Stack-Crates aus docs/PLAN.md §2.1 (z. B. tokio, reqwest,
+# schemars, tracing, async-trait) werden in T3–T8 ergänzt, sobald sie genutzt werden,
 # um `cargo::unused_workspace_dependencies`-Warnungen zu vermeiden.
 
 [workspace.lints.rust]
