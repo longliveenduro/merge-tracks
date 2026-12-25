@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 async-trait.workspace = true
+oo7.workspace = true
 reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true

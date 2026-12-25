@@ -152,7 +152,7 @@ pub struct Config {
     pub encoding: EncodingConfig,
     /// Schwellenwerte für `silencedetect` und das Einrasten von Schnittpunkten.
     pub silence: SilenceConfig,
-    /// Parameter für den multimodalen LLM-Client (API-Key bleibt strikt in Umgebungsvariablen).
+    /// Parameter für den multimodalen LLM-Client (API-Key kommt aus `GEMINI_API_KEY` oder dem System-Keyring, nie aus TOML).
     pub llm: LlmConfig,
 }
 
@@ -697,7 +697,7 @@ impl LlmConfig {
     }
 }
 
-/// Parameter für den multimodalen LLM-Client (ohne API-Key; dieser kommt aus `GEMINI_API_KEY`).
+/// Parameter für den multimodalen LLM-Client (ohne API-Key; dieser kommt aus `GEMINI_API_KEY` oder dem System-Keyring, nie aus TOML).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LlmConfig {

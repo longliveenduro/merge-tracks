@@ -10,15 +10,16 @@ use std::fmt;
 use std::sync::Arc;
 
 use merge_tracks_core::{
-    AnalysisOutcome, AnalyzeRequest, ApiKey, Config, ExportResult, GeminiAnalyzer, GeminiConfig,
-    LlmAnalyzer, PipelineEvent, RunExportRequest, analyze_with_config, export_validated_plan,
+    AnalysisOutcome, AnalyzeRequest, ApiKey, ApiKeyStore, Config, ExportResult, GeminiAnalyzer,
+    GeminiConfig, KeyringAvailability, KeyringError, LlmAnalyzer, PipelineEvent, RunExportRequest,
+    SystemKeyring, analyze_with_config, export_validated_plan, probe_keyring_availability,
 };
 use relm4::{ComponentSender, Worker};
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
-use crate::state::format_pipeline_error;
+use crate::state::{AnalysisApiKeyInput, format_pipeline_error};
 
 /// Vollständig parametrisierter Analyse-Auftrag für den Hintergrund-Worker.
 pub struct AnalysisJob {
@@ -28,8 +29,8 @@ pub struct AnalysisJob {
     pub config: Config,
     /// Vorbereiteter Analyse-Request.
     pub request: AnalyzeRequest,
-    /// Gekapselter API-Schlüssel (nur in `Debug` redigiert).
-    pub api_key: ApiKey,
+    /// Direkt gesetzter API-Key oder Auftrag zum Laden aus dem System-Keyring.
+    pub api_key: AnalysisApiKeyInput,
 }
 
 impl fmt::Debug for AnalysisJob {
@@ -61,6 +62,12 @@ pub enum WorkerInput {
     StartExport(Box<ExportJob>),
     /// Bricht den aktuell laufenden Task sofort ab.
     Cancel,
+    /// Prüft passiv den Status des System-Keyrings (ohne Entsperr-Dialog).
+    CheckKeyring,
+    /// Speichert den übergebenen API-Key im System-Keyring.
+    SaveApiKeyToKeyring(ApiKey),
+    /// Löscht den gespeicherten API-Key aus dem System-Keyring.
+    DeleteApiKeyFromKeyring,
 }
 
 /// Rückmeldungen des Hintergrund-Workers an die Relm4-GUI.
@@ -101,6 +108,24 @@ pub enum WorkerOutput {
         /// Ausführliche Fehlerbeschreibung inkl. Lösungshinweis.
         detail: String,
     },
+    /// Ergebnis der passiven Keyring-Statusprüfung.
+    KeyringChecked(KeyringAvailability),
+    /// API-Key wurde erfolgreich im System-Keyring gespeichert.
+    KeyringSaved,
+    /// Löschvorgang im System-Keyring wurde abgeschlossen.
+    KeyringDeleted {
+        /// Gibt an, ob ein vorhandener Eintrag entfernt wurde.
+        removed: bool,
+    },
+    /// Eine Keyring-Schreib- oder Löschoperation schlug fehl.
+    KeyringFailed {
+        /// Kurzer deutscher Fehlertitel.
+        title: String,
+        /// Ausführliche Fehlerbeschreibung.
+        detail: String,
+        /// Optional aktualisierter Keyring-Verfügbarkeitsstatus.
+        availability: Option<KeyringAvailability>,
+    },
 }
 
 struct ActiveTask {
@@ -113,6 +138,7 @@ pub struct WorkerEngine {
     runtime: Runtime,
     active_task: Option<ActiveTask>,
     analyzer_override: Option<Arc<dyn LlmAnalyzer>>,
+    api_key_store: Arc<dyn ApiKeyStore>,
 }
 
 impl fmt::Debug for WorkerEngine {
@@ -120,18 +146,28 @@ impl fmt::Debug for WorkerEngine {
         f.debug_struct("WorkerEngine")
             .field("has_active_task", &self.active_task.is_some())
             .field("has_analyzer_override", &self.analyzer_override.is_some())
+            .field("api_key_store", &self.api_key_store)
             .finish()
     }
 }
 
 impl WorkerEngine {
-    /// Erstellt eine neue Engine mit dedizierter Tokio-Runtime.
+    /// Erstellt eine neue Engine mit dedizierter Tokio-Runtime und [`SystemKeyring`].
     pub fn new(analyzer_override: Option<Arc<dyn LlmAnalyzer>>) -> Self {
+        Self::with_api_key_store(analyzer_override, Arc::new(SystemKeyring::new()))
+    }
+
+    /// Erstellt eine Engine mit explizitem [`ApiKeyStore`] (z. B. für headless Tests).
+    pub fn with_api_key_store(
+        analyzer_override: Option<Arc<dyn LlmAnalyzer>>,
+        api_key_store: Arc<dyn ApiKeyStore>,
+    ) -> Self {
         let runtime = build_tokio_runtime();
         Self {
             runtime,
             active_task: None,
             analyzer_override,
+            api_key_store,
         }
     }
 
@@ -145,6 +181,9 @@ impl WorkerEngine {
             WorkerInput::StartAnalysis(job) => self.start_analysis(*job, emit),
             WorkerInput::StartExport(job) => self.start_export(*job, emit),
             WorkerInput::Cancel => self.cancel_active(emit),
+            WorkerInput::CheckKeyring => self.spawn_check_keyring(emit),
+            WorkerInput::SaveApiKeyToKeyring(key) => self.spawn_save_keyring(key, emit),
+            WorkerInput::DeleteApiKeyFromKeyring => self.spawn_delete_keyring(emit),
         }
     }
 
@@ -155,11 +194,57 @@ impl WorkerEngine {
         self.abort_existing_silently();
         let job_id = job.job_id;
         let analyzer_override = self.analyzer_override.clone();
+        let api_key_store = Arc::clone(&self.api_key_store);
         info!(job_id, model = %job.config.llm.model, "Starte Analyse-Task");
         let handle = self.runtime.spawn(async move {
-            run_analysis_task(job, analyzer_override, emit).await;
+            run_analysis_task(job, analyzer_override, api_key_store, emit).await;
         });
         self.active_task = Some(ActiveTask { job_id, handle });
+    }
+
+    fn spawn_check_keyring<F>(&self, emit: Arc<F>)
+    where
+        F: Fn(WorkerOutput) + Send + Sync + 'static,
+    {
+        let store = Arc::clone(&self.api_key_store);
+        self.runtime.spawn(async move {
+            let availability = probe_keyring_availability(store.as_ref()).await;
+            emit(WorkerOutput::KeyringChecked(availability));
+        });
+    }
+
+    fn spawn_save_keyring<F>(&self, api_key: ApiKey, emit: Arc<F>)
+    where
+        F: Fn(WorkerOutput) + Send + Sync + 'static,
+    {
+        let store = Arc::clone(&self.api_key_store);
+        self.runtime.spawn(async move {
+            match store.save_gemini_api_key(&api_key).await {
+                Ok(()) => emit(WorkerOutput::KeyringSaved),
+                Err(err) => emit(WorkerOutput::KeyringFailed {
+                    title: "API-Key konnte nicht gespeichert werden".to_owned(),
+                    detail: err.to_string(),
+                    availability: keyring_error_to_availability(&err),
+                }),
+            }
+        });
+    }
+
+    fn spawn_delete_keyring<F>(&self, emit: Arc<F>)
+    where
+        F: Fn(WorkerOutput) + Send + Sync + 'static,
+    {
+        let store = Arc::clone(&self.api_key_store);
+        self.runtime.spawn(async move {
+            match store.delete_gemini_api_key().await {
+                Ok(removed) => emit(WorkerOutput::KeyringDeleted { removed }),
+                Err(err) => emit(WorkerOutput::KeyringFailed {
+                    title: "API-Key konnte nicht gelöscht werden".to_owned(),
+                    detail: err.to_string(),
+                    availability: keyring_error_to_availability(&err),
+                }),
+            }
+        });
     }
 
     fn start_export<F>(&mut self, job: ExportJob, emit: Arc<F>)
@@ -241,12 +326,24 @@ fn build_tokio_runtime() -> Runtime {
 async fn run_analysis_task<F>(
     job: AnalysisJob,
     analyzer_override: Option<Arc<dyn LlmAnalyzer>>,
+    api_key_store: Arc<dyn ApiKeyStore>,
     emit: Arc<F>,
 ) where
     F: Fn(WorkerOutput) + Send + Sync + 'static,
 {
     let job_id = job.job_id;
-    let analyzer = match resolve_analyzer(&job.config, job.api_key, analyzer_override) {
+    let api_key = match resolve_job_api_key(job.api_key, api_key_store.as_ref()).await {
+        Ok(key) => key,
+        Err((title, detail)) => {
+            emit(WorkerOutput::Failed {
+                job_id,
+                title,
+                detail,
+            });
+            return;
+        }
+    };
+    let analyzer = match resolve_analyzer(&job.config, api_key, analyzer_override) {
         Ok(analyzer) => analyzer,
         Err((title, detail)) => {
             emit(WorkerOutput::Failed {
@@ -277,6 +374,35 @@ async fn run_analysis_task<F>(
                 detail,
             });
         }
+    }
+}
+
+async fn resolve_job_api_key(
+    input: AnalysisApiKeyInput,
+    store: &dyn ApiKeyStore,
+) -> Result<ApiKey, (String, String)> {
+    match input {
+        AnalysisApiKeyInput::Direct(key) => Ok(key),
+        AnalysisApiKeyInput::FromKeyring => match store.load_gemini_api_key().await {
+            Ok(Some(key)) => Ok(key),
+            Ok(None) => Err((
+                "API-Key fehlt".to_owned(),
+                "Im System-Keyring wurde kein Gemini-API-Key gefunden.".to_owned(),
+            )),
+            Err(err) => Err(("Keyring-Zugriff fehlgeschlagen".to_owned(), err.to_string())),
+        },
+    }
+}
+
+fn keyring_error_to_availability(err: &KeyringError) -> Option<KeyringAvailability> {
+    match err {
+        KeyringError::Locked { .. } => Some(KeyringAvailability::Locked),
+        KeyringError::Unavailable { reason } => {
+            Some(KeyringAvailability::Unavailable(reason.clone()))
+        }
+        KeyringError::Dismissed
+        | KeyringError::InvalidSecret { .. }
+        | KeyringError::Backend { .. } => None,
     }
 }
 
@@ -324,8 +450,9 @@ fn resolve_analyzer(
 mod tests {
     use super::*;
     use merge_tracks_core::{
-        AudioInput, ChapterIdentification, MockLlmAnalyzer, RawMergeSuggestion,
-        SplitValidationMode, TranscriptInput, UserConfigSource,
+        AudioInput, ChapterIdentification, InMemoryApiKeyStore, MockLlmAnalyzer,
+        RawMergeSuggestion, SimulatedKeyringFailure, SplitValidationMode, TranscriptInput,
+        UserConfigSource,
     };
     use std::path::Path;
     use std::process::Stdio;
@@ -416,7 +543,7 @@ mod tests {
             job_id,
             config: Config::default(),
             request,
-            api_key: ApiKey::new("test-key").expect("key"),
+            api_key: AnalysisApiKeyInput::Direct(ApiKey::new("test-key").expect("key")),
         }
     }
 
@@ -521,5 +648,87 @@ mod tests {
         );
         let (_, terminal) = wait_for_terminal(&rx);
         assert!(matches!(terminal, WorkerOutput::Failed { job_id: 3, .. }));
+    }
+
+    #[test]
+    fn worker_keyring_roundtrip_and_from_keyring_analysis() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        create_synthetic_track(dir.path());
+        let store = Arc::new(InMemoryApiKeyStore::empty());
+        let mock = Arc::new(MockLlmAnalyzer::deterministic());
+        let mut engine = WorkerEngine::with_api_key_store(Some(mock), store);
+
+        // Initial leer
+        let (emit, rx) = channel_emitter();
+        engine.handle_input(WorkerInput::CheckKeyring, emit);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).expect("checked"),
+            WorkerOutput::KeyringChecked(KeyringAvailability::Empty)
+        ));
+
+        // Speichern & prüfen
+        let (emit, rx) = channel_emitter();
+        engine.handle_input(
+            WorkerInput::SaveApiKeyToKeyring(ApiKey::new("gm-worker-secret").expect("key")),
+            emit,
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).expect("saved"),
+            WorkerOutput::KeyringSaved
+        ));
+        let (emit, rx) = channel_emitter();
+        engine.handle_input(WorkerInput::CheckKeyring, emit);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).expect("stored"),
+            WorkerOutput::KeyringChecked(KeyringAvailability::Stored)
+        ));
+
+        // Analyse mit FromKeyring läuft erfolgreich durch
+        let mut job = test_analysis_job(11, dir.path(), None);
+        job.api_key = AnalysisApiKeyInput::FromKeyring;
+        let (emit, rx) = channel_emitter();
+        engine.handle_input(WorkerInput::StartAnalysis(Box::new(job)), emit);
+        let (_, terminal) = wait_for_terminal(&rx);
+        assert!(matches!(
+            terminal,
+            WorkerOutput::AnalysisCompleted { job_id: 11, .. }
+        ));
+
+        // Löschen & prüfen
+        let (emit, rx) = channel_emitter();
+        engine.handle_input(WorkerInput::DeleteApiKeyFromKeyring, emit);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).expect("deleted"),
+            WorkerOutput::KeyringDeleted { removed: true }
+        ));
+
+        // Analyse mit leerem Keyring schlägt sauber fehl
+        let mut missing_job = test_analysis_job(12, dir.path(), None);
+        missing_job.api_key = AnalysisApiKeyInput::FromKeyring;
+        let (emit, rx) = channel_emitter();
+        engine.handle_input(WorkerInput::StartAnalysis(Box::new(missing_job)), emit);
+        let (_, missing_terminal) = wait_for_terminal(&rx);
+        assert!(matches!(
+            missing_terminal,
+            WorkerOutput::Failed { job_id: 12, .. }
+        ));
+
+        // Nicht verfügbarer Store meldet KeyringFailed mit Availability
+        let failing_store = Arc::new(InMemoryApiKeyStore::failing(
+            SimulatedKeyringFailure::Unavailable("kein Daemon".to_owned()),
+        ));
+        let mut failing_engine = WorkerEngine::with_api_key_store(None, failing_store);
+        let (emit, rx) = channel_emitter();
+        failing_engine.handle_input(
+            WorkerInput::SaveApiKeyToKeyring(ApiKey::new("gm-fail").expect("key")),
+            emit,
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).expect("failed"),
+            WorkerOutput::KeyringFailed {
+                availability: Some(KeyringAvailability::Unavailable(_)),
+                ..
+            }
+        ));
     }
 }
