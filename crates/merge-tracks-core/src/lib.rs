@@ -4,11 +4,19 @@
 //! (Konfiguration, Track-Discovery, Transcript-Parsing, Audio-Analyse,
 //! Silence-Snapping, LLM-Integration und `ffmpeg`-Export).
 
+pub mod audio;
 pub mod config;
 pub mod discovery;
 pub mod model;
 pub mod sanitize;
 
+pub use audio::{
+    AudioError, AudioFormatReport, AudioProbe, AudioToolchainInfo, AudioTools, DEFAULT_FFMPEG_BIN,
+    DEFAULT_FFPROBE_BIN, InspectedTrack, REQUIRED_MP3_ENCODER, TrackInspectionResult,
+    check_audio_tools, detect_silence, detect_silence_with_duration, format_silencedetect_filter,
+    has_audio_encoder, inspect_track, inspect_tracks, parse_ffprobe_json,
+    parse_silencedetect_output, probe_audio,
+};
 pub use config::{Config, ConfigError, ConfigOverrides, PromptContext};
 pub use discovery::{
     DiscoveredTrack, DiscoveryError, DiscoveryResult, DiscoveryWarning, discover_cover,
@@ -32,6 +40,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Basis-Fehlertyp der Kernbibliothek.
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
+    /// Fehler bei der Audio-Werkzeugprüfung, `ffprobe`-Inspektion oder Stille-Erkennung.
+    #[error(transparent)]
+    Audio(#[from] audio::AudioError),
+
     /// Fehler beim Laden, Validieren oder Rendern der Konfiguration.
     #[error(transparent)]
     Config(#[from] config::ConfigError),
@@ -81,6 +93,15 @@ mod tests {
             err.to_string(),
             "Funktion noch nicht implementiert: pipeline"
         );
+    }
+
+    #[test]
+    fn audio_error_converts_into_core_error() {
+        let audio_err = AudioError::NoAudioStream;
+        let expected = audio_err.to_string();
+        let core_err = CoreError::from(audio_err);
+        assert!(matches!(core_err, CoreError::Audio(_)));
+        assert_eq!(core_err.to_string(), expected);
     }
 
     #[test]
