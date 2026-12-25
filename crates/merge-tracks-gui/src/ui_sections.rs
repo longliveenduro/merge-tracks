@@ -10,7 +10,7 @@ use std::rc::Rc;
 use relm4::ComponentSender;
 use relm4::adw;
 use relm4::adw::prelude::*;
-use relm4::gtk;
+use relm4::gtk::{self, glib};
 
 use crate::app::{
     ActionMsg, App, AppMsg, ConfigMsg, DialogMsg, InputMsg, JobAction, NoticeMsg, SourceMsg,
@@ -87,8 +87,9 @@ impl GuiSections {
         }
     }
 
-    /// Hängt alle Sektionsgruppen in definierter Reihenfolge an `container` an.
+    /// Hängt Drop-Zone und alle Sektionsgruppen in definierter Reihenfolge an `container` an.
     pub fn append_to(&self, container: &gtk::Box) {
+        container.append(&self.inputs.drop_zone);
         container.append(&self.inputs.group);
         container.append(&self.llm.group);
         container.append(&self.config.group);
@@ -99,6 +100,8 @@ impl GuiSections {
 /// Widget-Handles der Eingabe-Sektion.
 #[derive(Debug)]
 pub struct InputSectionWidgets {
+    /// Drop-Zone-Karte oberhalb der Eingabe-Zeilen.
+    pub drop_zone: gtk::Box,
     /// Übergeordnete `PreferencesGroup`.
     pub group: adw::PreferencesGroup,
     audio_dir_row: adw::ActionRow,
@@ -144,6 +147,7 @@ impl InputSectionWidgets {
                 self.overwrite_row.set_active(settings.overwrite);
             }
         });
+        self.drop_zone.set_sensitive(!busy);
         self.group.set_sensitive(!busy);
     }
 
@@ -345,11 +349,8 @@ fn build_input_section(
     sender: &ComponentSender<App>,
     syncing: &Rc<Cell<bool>>,
 ) -> InputSectionWidgets {
-    let group = adw::PreferencesGroup::builder()
-        .title("Eingaben & Ziel")
-        .build();
-    let drop_card = build_drop_zone();
-    group.add(&drop_card);
+    let group = build_preferences_group("Eingaben & Ziel");
+    let drop_zone = build_drop_zone();
 
     let audio_dir_row = build_path_row(
         "Audio-Ordner",
@@ -361,6 +362,7 @@ fn build_input_section(
     let discovery_icon = gtk::Image::from_icon_name("dialog-information-symbolic");
     let discovery_row = adw::ActionRow::builder()
         .title("Ordner-Vorschau")
+        .use_markup(false)
         .visible(false)
         .build();
     discovery_row.add_prefix(&discovery_icon);
@@ -389,6 +391,7 @@ fn build_input_section(
     group.add(&overwrite_row);
 
     InputSectionWidgets {
+        drop_zone,
         group,
         audio_dir_row,
         discovery_row,
@@ -406,7 +409,6 @@ fn build_drop_zone() -> gtk::Box {
     let box_widget = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(6)
-        .margin_bottom(10)
         .halign(gtk::Align::Fill)
         .css_classes(["drop-zone"])
         .build();
@@ -433,6 +435,7 @@ fn build_drop_zone() -> gtk::Box {
 fn build_transcript_row(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) -> adw::EntryRow {
     let entry = adw::EntryRow::builder()
         .title("Transcript (Google-Doc-URL oder lokaler Pfad)")
+        .use_markup(false)
         .build();
     let open_btn = suffix_button("Datei wählen…", sender.clone(), || {
         AppMsg::Dialog(DialogMsg::Transcript)
@@ -459,6 +462,7 @@ fn build_overwrite_row(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) 
     let row = adw::SwitchRow::builder()
         .title("Bestehende Zieldatei überschreiben")
         .subtitle("Entspricht dem CLI-Flag --overwrite")
+        .use_markup(false)
         .build();
     let tx = sender.clone();
     let guard = Rc::clone(syncing);
@@ -473,15 +477,17 @@ fn build_overwrite_row(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) 
 }
 
 fn build_llm_section(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) -> LlmSectionWidgets {
-    let group = adw::PreferencesGroup::builder().title("Gemini API").build();
+    let group = build_preferences_group("Gemini API");
     let status_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
     let status_row = adw::ActionRow::builder()
         .title("API-Key-Status")
         .subtitle(ApiKeyStatus::Missing.label())
+        .use_markup(false)
         .build();
     status_row.add_prefix(&status_icon);
     let session_key_entry = adw::PasswordEntryRow::builder()
         .title("Sitzungs-API-Key (optional, nur im RAM)")
+        .use_markup(false)
         .build();
     let key_tx = sender.clone();
     session_key_entry.connect_changed(move |row| {
@@ -489,7 +495,10 @@ fn build_llm_section(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) ->
             ConfigMsg::SessionApiKeyChanged(row.text().to_string()),
         )));
     });
-    let model_entry = adw::EntryRow::builder().title("Gemini-Modell").build();
+    let model_entry = adw::EntryRow::builder()
+        .title("Gemini-Modell")
+        .use_markup(false)
+        .build();
     let model_tx = sender.clone();
     let guard = Rc::clone(syncing);
     model_entry.connect_changed(move |row| {
@@ -516,9 +525,7 @@ fn build_config_section(
     sender: &ComponentSender<App>,
     syncing: &Rc<Cell<bool>>,
 ) -> ConfigSectionWidgets {
-    let group = adw::PreferencesGroup::builder()
-        .title("Prompt & Pausen-Defaults")
-        .build();
+    let group = build_preferences_group("Prompt & Pausen-Defaults");
     let (prompt_expander, prompt_buffer, prompt_status_label) =
         build_prompt_expander(sender, syncing);
     let (pause_expander, pause_rows) = build_pause_expander(sender, syncing);
@@ -539,6 +546,7 @@ fn build_prompt_expander(
     let expander = adw::ExpanderRow::builder()
         .title("Prompt-Template")
         .subtitle("Konfigurierbares Template mit {{platzhaltern}}")
+        .use_markup(false)
         .build();
     let buffer = gtk::TextBuffer::new(None);
     let text_view = gtk::TextView::builder()
@@ -596,6 +604,7 @@ fn build_pause_expander(
     let expander = adw::ExpanderRow::builder()
         .title("Pausen-Defaults (Sekunden)")
         .subtitle("Nach Titel, zwischen Abschnitten/Tracks, vor Bonus, Min/Max")
+        .use_markup(false)
         .build();
     let rows = [
         build_pause_spin_row(
@@ -630,6 +639,7 @@ fn build_pause_expander(
     }
     let reset_row = adw::ActionRow::builder()
         .title("Standardwerte wiederherstellen")
+        .use_markup(false)
         .build();
     reset_row.add_suffix(&suffix_button("Zurücksetzen", sender.clone(), || {
         AppMsg::Input(InputMsg::Config(ConfigMsg::ResetPauseDefaults))
@@ -649,6 +659,7 @@ fn build_pause_spin_row(
         .title(title)
         .adjustment(&adj)
         .digits(1)
+        .use_markup(false)
         .build();
     let tx = sender.clone();
     let guard = Rc::clone(syncing);
@@ -664,9 +675,7 @@ fn build_pause_spin_row(
 }
 
 fn build_execution_section(sender: &ComponentSender<App>) -> ExecutionSectionWidgets {
-    let group = adw::PreferencesGroup::builder()
-        .title("Ausführung & Ergebnis")
-        .build();
+    let group = build_preferences_group("Ausführung & Ergebnis");
     let (progress_box, phase_label, detail_label, progress_bar, cancel_button) =
         build_progress_box(sender);
     let (error_box, error_title_label, error_detail_label) = build_error_box(sender);
@@ -720,8 +729,8 @@ fn build_progress_box(
     let cancel_button = gtk::Button::builder()
         .label("Abbrechen")
         .visible(false)
-        .css_classes(["destructive-action"])
         .build();
+    cancel_button.add_css_class("destructive-action");
     let tx = sender.clone();
     cancel_button.connect_clicked(move |_| {
         tx.input(AppMsg::Action(ActionMsg::Job(JobAction::CancelJob)));
@@ -863,6 +872,7 @@ fn build_details_expander() -> (gtk::ListBox, gtk::TextBuffer) {
     let expander = adw::ExpanderRow::builder()
         .title("Plan-Details & FFmpeg-Befehl")
         .subtitle("Interaktiver Review-Editor folgt in Issue #14")
+        .use_markup(false)
         .build();
     expander.add_row(&scroller);
     let list = gtk::ListBox::builder()
@@ -883,6 +893,7 @@ fn build_path_row(
     let row = adw::ActionRow::builder()
         .title(title)
         .subtitle(subtitle)
+        .use_markup(false)
         .build();
     row.add_suffix(&suffix_button(button_label, sender, make_msg));
     row
@@ -895,7 +906,10 @@ fn build_clearable_path_row(
     make_open_msg: impl Fn() -> AppMsg + 'static,
     make_clear_msg: impl Fn() -> AppMsg + 'static,
 ) -> (adw::ActionRow, gtk::Button) {
-    let row = adw::ActionRow::builder().title(title).build();
+    let row = adw::ActionRow::builder()
+        .title(title)
+        .use_markup(false)
+        .build();
     let clear_btn = clear_icon_button(sender.clone(), make_clear_msg);
     clear_btn.set_visible(false);
     row.add_suffix(&suffix_button(button_label, sender.clone(), make_open_msg));
@@ -926,8 +940,8 @@ fn clear_icon_button(
         .icon_name("edit-clear-symbolic")
         .tooltip_text("Zurücksetzen")
         .valign(gtk::Align::Center)
-        .css_classes(["flat"])
         .build();
+    button.add_css_class("flat");
     button.connect_clicked(move |_| {
         sender.input(make_msg());
     });
@@ -960,4 +974,34 @@ fn with_sync_guard(guard: &Rc<Cell<bool>>, update: impl FnOnce()) {
     guard.set(true);
     update();
     guard.set(false);
+}
+
+fn escape_markup_text(text: &str) -> String {
+    glib::markup_escape_text(text).to_string()
+}
+
+fn build_preferences_group(title: &str) -> adw::PreferencesGroup {
+    adw::PreferencesGroup::builder()
+        .title(escape_markup_text(title))
+        .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_markup_text;
+
+    #[test]
+    fn escape_markup_text_escapes_group_titles_and_special_chars() {
+        assert_eq!(escape_markup_text("Eingaben & Ziel"), "Eingaben &amp; Ziel");
+        assert_eq!(
+            escape_markup_text("Prompt & Pausen-Defaults"),
+            "Prompt &amp; Pausen-Defaults"
+        );
+        assert_eq!(
+            escape_markup_text("Ausführung & Ergebnis"),
+            "Ausführung &amp; Ergebnis"
+        );
+        assert_eq!(escape_markup_text("<a & b>"), "&lt;a &amp; b&gt;");
+        assert_eq!(escape_markup_text("Gemini API"), "Gemini API");
+    }
 }
