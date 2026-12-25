@@ -177,22 +177,25 @@ pub struct DiscoveryResult {
 /// Nicht passende Muster, Unicode-Dateinamen oder `u32`-Überläufe liefern sicher `None`.
 #[must_use]
 pub fn parse_track_filename(file_name: &str) -> Option<u32> {
-    let min_len = TRACK_PREFIX.len() + TRACK_SUFFIX.len() + 1;
-    if file_name.len() < min_len {
-        return None;
-    }
-    let suffix_start = file_name.len() - TRACK_SUFFIX.len();
-    let prefix = file_name.get(..TRACK_PREFIX.len())?;
-    let digits = file_name.get(TRACK_PREFIX.len()..suffix_start)?;
-    let suffix = file_name.get(suffix_start..)?;
-
-    if !prefix.eq_ignore_ascii_case(TRACK_PREFIX) || !suffix.eq_ignore_ascii_case(TRACK_SUFFIX) {
-        return None;
-    }
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let digits = strip_track_affixes(file_name)?;
+    if !is_ascii_digits(digits) {
         return None;
     }
     digits.parse::<u32>().ok()
+}
+
+fn strip_track_affixes(file_name: &str) -> Option<&str> {
+    let suffix_start = file_name.len().checked_sub(TRACK_SUFFIX.len())?;
+    let (stem, suffix) = file_name.split_at_checked(suffix_start)?;
+    let (prefix, digits) = stem.split_at_checked(TRACK_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(TRACK_PREFIX) || !suffix.eq_ignore_ascii_case(TRACK_SUFFIX) {
+        return None;
+    }
+    Some(digits)
+}
+
+fn is_ascii_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Ermittelt ein optionales Cover-Bild im angegebenen Verzeichnis oder validiert `explicit_cover`.

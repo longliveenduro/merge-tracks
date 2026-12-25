@@ -2,7 +2,7 @@
 
 **merge-tracks** ist ein in Rust entwickeltes Werkzeug für **Ubuntu 26.04 LTS (64-bit, Wayland)**, mit dem einzelne Hörbuch-MP3-Dateien (`track{i}.mp3`) automatisiert und kontextsensibel zu einem fertigen Kapitel-Track zusammengeführt werden – inklusive natürlicher Pausen **zwischen und innerhalb** der MP3-Dateien, eingebettetem Cover-Art und vollständigen ID3v2.3-Metadaten.
 
-> **Projektstatus:** Milestones **M1** (T1–T3: [Issue #3](https://github.com/longliveenduro/merge-tracks/issues/3), [Issue #4](https://github.com/longliveenduro/merge-tracks/issues/4), [Issue #5](https://github.com/longliveenduro/merge-tracks/issues/5)) und **M2** (T4–T6: [Issue #6](https://github.com/longliveenduro/merge-tracks/issues/6), [Issue #7](https://github.com/longliveenduro/merge-tracks/issues/7), [Issue #8](https://github.com/longliveenduro/merge-tracks/issues/8)) sind abgeschlossen; in Milestone **M3** ist der Transcript-Fetcher & Kapitel-/Offset-Parser ([Issue #9](https://github.com/longliveenduro/merge-tracks/issues/9) / T7) umgesetzt. Als Nächstes folgen das `LlmAnalyzer`-Trait & der multimodale Gemini-API-Client ([Issue #10](https://github.com/longliveenduro/merge-tracks/issues/10) / T8, Abschluss von M3).
+> **Projektstatus:** Milestones **M1** (T1–T3: [Issue #3](https://github.com/longliveenduro/merge-tracks/issues/3), [Issue #4](https://github.com/longliveenduro/merge-tracks/issues/4), [Issue #5](https://github.com/longliveenduro/merge-tracks/issues/5)), **M2** (T4–T6: [Issue #6](https://github.com/longliveenduro/merge-tracks/issues/6), [Issue #7](https://github.com/longliveenduro/merge-tracks/issues/7), [Issue #8](https://github.com/longliveenduro/merge-tracks/issues/8)) und **M3** (T7–T8: [Issue #9](https://github.com/longliveenduro/merge-tracks/issues/9), [Issue #10](https://github.com/longliveenduro/merge-tracks/issues/10)) sind abgeschlossen. Als Nächstes folgt Milestone **M4** mit der End-to-End Orchestrierung & dem CLI-MVP ([Issue #11](https://github.com/longliveenduro/merge-tracks/issues/11) / T9).
 
 ## Kernfunktionen (geplant)
 
@@ -42,7 +42,7 @@ cargo build --workspace
 cargo test --workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings -D clippy::cognitive_complexity
-lizard -l rust -C 10 crates/
+lizard -l rust -C 8 crates/
 cargo llvm-cov --package merge-tracks-core
 ```
 

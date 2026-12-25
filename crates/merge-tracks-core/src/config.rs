@@ -22,6 +22,30 @@ pub const USER_CONFIG_DIR_NAME: &str = "merge-tracks";
 /// Dateiname für die globale Benutzerkonfiguration.
 pub const USER_CONFIG_FILENAME: &str = "config.toml";
 
+/// Standard-Modellbezeichner für den multimodalen LLM-Client.
+pub const DEFAULT_LLM_MODEL: &str = "gemini-3.8-flash";
+
+/// Standard-Timeout für LLM-Analyseanfragen (in Sekunden).
+pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 120;
+
+/// Standard-Timeout für Audio-Uploads zur LLM-Files-API (in Sekunden).
+pub const DEFAULT_LLM_UPLOAD_TIMEOUT_SECS: u64 = 180;
+
+/// Standardanzahl an Wiederholungsversuchen bei transienten API-Fehlern (`429`/`5xx`).
+pub const DEFAULT_LLM_MAX_RETRIES: u32 = 3;
+
+/// Initiale Wartezeit für exponentielles Backoff bei Retries (in Millisekunden).
+pub const DEFAULT_LLM_INITIAL_BACKOFF_MS: u64 = 500;
+
+/// Maximale Wartezeit zwischen zwei Retry-Versuchen (in Millisekunden).
+pub const DEFAULT_LLM_MAX_BACKOFF_MS: u64 = 10_000;
+
+/// Abfrageintervall beim Warten auf den `ACTIVE`-Status hochgeladener Dateien (in Millisekunden).
+pub const DEFAULT_LLM_POLL_INTERVAL_MS: u64 = 1_000;
+
+/// Maximale Wartezeit auf die serverseitige Verarbeitung hochgeladener Audiodateien (in Sekunden).
+pub const DEFAULT_LLM_FILE_PROCESSING_TIMEOUT_SECS: u64 = 120;
+
 /// Alle unterstützten Platzhalter für Prompt-Templates (ohne umschließende `{{` / `}}`).
 pub const ALLOWED_PROMPT_PLACEHOLDERS: &[&str] = &[
     "transcript_url",
@@ -128,6 +152,8 @@ pub struct Config {
     pub encoding: EncodingConfig,
     /// Schwellenwerte für `silencedetect` und das Einrasten von Schnittpunkten.
     pub silence: SilenceConfig,
+    /// Parameter für den multimodalen LLM-Client (API-Key bleibt strikt in Umgebungsvariablen).
+    pub llm: LlmConfig,
 }
 
 /// Konfiguration für das Prompt-Template.
@@ -408,6 +434,8 @@ pub struct ConfigOverrides {
     pub encoding: EncodingOverrides,
     /// Optionale Überschreibungen für `[silence]`.
     pub silence: SilenceOverrides,
+    /// Optionale Überschreibungen für `[llm]`.
+    pub llm: LlmOverrides,
 }
 
 /// Partielle Überschreibungen für [`PromptConfig`].
@@ -569,6 +597,7 @@ impl Config {
         self.metadata_defaults.apply(overrides.metadata_defaults);
         self.encoding.apply(overrides.encoding);
         self.silence.apply(overrides.silence);
+        self.llm.apply(overrides.llm);
     }
 
     /// Validiert alle Konfigurationssektionen inkl. Prompt-Template-Platzhaltern.
@@ -578,6 +607,7 @@ impl Config {
         self.metadata_defaults.validate()?;
         self.encoding.validate()?;
         self.silence.validate()?;
+        self.llm.validate()?;
         Ok(())
     }
 
@@ -649,6 +679,111 @@ impl SilenceConfig {
             overrides.min_edge_distance_sec,
         );
     }
+}
+
+impl LlmConfig {
+    fn apply(&mut self, overrides: LlmOverrides) {
+        apply_opt(&mut self.model, overrides.model);
+        apply_opt(&mut self.timeout_secs, overrides.timeout_secs);
+        apply_opt(&mut self.upload_timeout_secs, overrides.upload_timeout_secs);
+        apply_opt(&mut self.max_retries, overrides.max_retries);
+        apply_opt(&mut self.initial_backoff_ms, overrides.initial_backoff_ms);
+        apply_opt(&mut self.max_backoff_ms, overrides.max_backoff_ms);
+        apply_opt(&mut self.poll_interval_ms, overrides.poll_interval_ms);
+        apply_opt(
+            &mut self.file_processing_timeout_secs,
+            overrides.file_processing_timeout_secs,
+        );
+    }
+}
+
+/// Parameter für den multimodalen LLM-Client (ohne API-Key; dieser kommt aus `GEMINI_API_KEY`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmConfig {
+    /// Modellbezeichner (z. B. `"gemini-3.8-flash"`).
+    pub model: String,
+    /// Timeout für `generateContent`-Anfragen in Sekunden (`> 0`).
+    pub timeout_secs: u64,
+    /// Timeout für Uploads zur Files API in Sekunden (`> 0`).
+    pub upload_timeout_secs: u64,
+    /// Maximale Wiederholungsversuche bei HTTP `429`/`5xx` (`0` deaktiviert Retries).
+    pub max_retries: u32,
+    /// Initiale Backoff-Verzögerung in Millisekunden (`> 0`).
+    pub initial_backoff_ms: u64,
+    /// Maximale Backoff-Verzögerung in Millisekunden (`>= initial_backoff_ms`).
+    pub max_backoff_ms: u64,
+    /// Polling-Intervall für den Dateistatus in Millisekunden (`> 0`).
+    pub poll_interval_ms: u64,
+    /// Maximale Wartezeit auf den `ACTIVE`-Status in Sekunden (`> 0`).
+    pub file_processing_timeout_secs: u64,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            model: DEFAULT_LLM_MODEL.to_owned(),
+            timeout_secs: DEFAULT_LLM_TIMEOUT_SECS,
+            upload_timeout_secs: DEFAULT_LLM_UPLOAD_TIMEOUT_SECS,
+            max_retries: DEFAULT_LLM_MAX_RETRIES,
+            initial_backoff_ms: DEFAULT_LLM_INITIAL_BACKOFF_MS,
+            max_backoff_ms: DEFAULT_LLM_MAX_BACKOFF_MS,
+            poll_interval_ms: DEFAULT_LLM_POLL_INTERVAL_MS,
+            file_processing_timeout_secs: DEFAULT_LLM_FILE_PROCESSING_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl LlmConfig {
+    /// Prüft Modellname und alle Zeit-/Retry-Grenzen auf Plausibilität.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_llm_model_name("llm.model", &self.model)?;
+        let positive_fields = [
+            ("llm.timeout_secs", self.timeout_secs),
+            ("llm.upload_timeout_secs", self.upload_timeout_secs),
+            ("llm.initial_backoff_ms", self.initial_backoff_ms),
+            ("llm.poll_interval_ms", self.poll_interval_ms),
+            (
+                "llm.file_processing_timeout_secs",
+                self.file_processing_timeout_secs,
+            ),
+        ];
+        for (field, value) in positive_fields {
+            ensure_positive_u64(field, value)?;
+        }
+        if self.max_backoff_ms < self.initial_backoff_ms {
+            return Err(ConfigError::InvalidValue {
+                field: "llm.max_backoff_ms",
+                reason: format!(
+                    "darf nicht kleiner als llm.initial_backoff_ms sein ({} < {})",
+                    self.max_backoff_ms, self.initial_backoff_ms
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Partielle Überschreibungen für [`LlmConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmOverrides {
+    /// Überschreibt `model`.
+    pub model: Option<String>,
+    /// Überschreibt `timeout_secs`.
+    pub timeout_secs: Option<u64>,
+    /// Überschreibt `upload_timeout_secs`.
+    pub upload_timeout_secs: Option<u64>,
+    /// Überschreibt `max_retries`.
+    pub max_retries: Option<u32>,
+    /// Überschreibt `initial_backoff_ms`.
+    pub initial_backoff_ms: Option<u64>,
+    /// Überschreibt `max_backoff_ms`.
+    pub max_backoff_ms: Option<u64>,
+    /// Überschreibt `poll_interval_ms`.
+    pub poll_interval_ms: Option<u64>,
+    /// Überschreibt `file_processing_timeout_secs`.
+    pub file_processing_timeout_secs: Option<u64>,
 }
 
 /// Werte zum Befüllen der unterstützten Platzhalter eines Prompt-Templates.
@@ -746,6 +881,32 @@ fn ensure_non_empty(field: &'static str, value: &str) -> Result<(), ConfigError>
         return Err(ConfigError::InvalidValue {
             field,
             reason: "darf nicht leer sein".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_positive_u64(field: &'static str, value: u64) -> Result<(), ConfigError> {
+    if value == 0 {
+        return Err(ConfigError::InvalidValue {
+            field,
+            reason: "muss größer als 0 sein".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_llm_model_name(field: &'static str, model: &str) -> Result<(), ConfigError> {
+    ensure_non_empty(field, model)?;
+    let has_invalid = model.chars().any(char::is_whitespace)
+        || ['/', '?', '#', '&'].iter().any(|ch| model.contains(*ch))
+        || model.contains("..");
+    if has_invalid {
+        return Err(ConfigError::InvalidValue {
+            field,
+            reason: format!(
+                "enthält unzulässige Zeichen (keine Leerzeichen, '/', '?', '#', '&' oder '..'): '{model}'"
+            ),
         });
     }
     Ok(())
@@ -1291,6 +1452,95 @@ min_edge_distance_sec = 0.5
         assert!(matches!(
             validate_prompt_template("Test {{a {{track_list}}"),
             Err(ConfigError::UnclosedPlaceholder)
+        ));
+    }
+
+    #[test]
+    fn llm_config_defaults_and_backward_compat_work() {
+        let cfg = Config::default();
+        assert_eq!(cfg.llm.model, DEFAULT_LLM_MODEL);
+        assert_eq!(cfg.llm.model, "gemini-3.8-flash");
+        assert_eq!(cfg.llm.timeout_secs, DEFAULT_LLM_TIMEOUT_SECS);
+        assert_eq!(cfg.llm.upload_timeout_secs, DEFAULT_LLM_UPLOAD_TIMEOUT_SECS);
+        assert_eq!(cfg.llm.max_retries, DEFAULT_LLM_MAX_RETRIES);
+        assert_eq!(cfg.llm.initial_backoff_ms, DEFAULT_LLM_INITIAL_BACKOFF_MS);
+        assert_eq!(cfg.llm.max_backoff_ms, DEFAULT_LLM_MAX_BACKOFF_MS);
+        assert_eq!(cfg.llm.poll_interval_ms, DEFAULT_LLM_POLL_INTERVAL_MS);
+        assert_eq!(
+            cfg.llm.file_processing_timeout_secs,
+            DEFAULT_LLM_FILE_PROCESSING_TIMEOUT_SECS
+        );
+
+        let without_llm = Config::from_toml_str("[encoding]\nbitrate = \"256k\"\n")
+            .expect("config without [llm] stays compatible");
+        assert_eq!(without_llm.llm, LlmConfig::default());
+    }
+
+    #[test]
+    fn llm_config_overrides_apply_selectively() {
+        let overrides = ConfigOverrides::from_toml_str(
+            r#"
+[llm]
+model = "gemini-3.5-flash-lite"
+timeout_secs = 90
+max_retries = 0
+initial_backoff_ms = 250
+max_backoff_ms = 2000
+"#,
+        )
+        .expect("llm overrides parse");
+        let mut merged = Config::default();
+        merged.apply_overrides(overrides);
+        merged.validate().expect("merged llm config is valid");
+        assert_eq!(merged.llm.model, "gemini-3.5-flash-lite");
+        assert_eq!(merged.llm.timeout_secs, 90);
+        assert_eq!(merged.llm.max_retries, 0);
+        assert_eq!(merged.llm.initial_backoff_ms, 250);
+        assert_eq!(merged.llm.max_backoff_ms, 2_000);
+        assert_eq!(merged.llm.poll_interval_ms, DEFAULT_LLM_POLL_INTERVAL_MS);
+    }
+
+    #[test]
+    fn llm_config_rejects_invalid_values_and_api_key_in_toml() {
+        let key_in_toml = ConfigOverrides::from_toml_str("[llm]\napi_key = \"secret\"\n")
+            .expect_err("api_key must not be accepted in TOML");
+        assert!(matches!(key_in_toml, ConfigError::ParseToml(_)));
+
+        let invalid_models = ["", "   ", "gemini/evil", "gemini?key=1", "a..b", "a b"];
+        for bad_model in invalid_models {
+            let mut cfg = Config::default();
+            cfg.llm.model = bad_model.to_owned();
+            assert!(
+                matches!(
+                    cfg.validate(),
+                    Err(ConfigError::InvalidValue {
+                        field: "llm.model",
+                        ..
+                    })
+                ),
+                "expected invalid model error for {bad_model:?}"
+            );
+        }
+
+        let mut bad_timeout = Config::default();
+        bad_timeout.llm.timeout_secs = 0;
+        assert!(matches!(
+            bad_timeout.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "llm.timeout_secs",
+                ..
+            })
+        ));
+
+        let mut bad_backoff = Config::default();
+        bad_backoff.llm.initial_backoff_ms = 2_000;
+        bad_backoff.llm.max_backoff_ms = 1_000;
+        assert!(matches!(
+            bad_backoff.validate(),
+            Err(ConfigError::InvalidValue {
+                field: "llm.max_backoff_ms",
+                ..
+            })
         ));
     }
 }
