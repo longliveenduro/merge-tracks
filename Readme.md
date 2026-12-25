@@ -2,7 +2,7 @@
 
 **merge-tracks** ist ein in Rust entwickeltes Werkzeug für **Ubuntu 26.04 LTS (64-bit, Wayland)**, mit dem einzelne Hörbuch-MP3-Dateien (`track{i}.mp3`) automatisiert und kontextsensibel zu einem fertigen Kapitel-Track zusammengeführt werden – inklusive natürlicher Pausen **zwischen und innerhalb** der MP3-Dateien, eingebettetem Cover-Art und vollständigen ID3v2.3-Metadaten.
 
-> **Projektstatus:** Milestones **M1** (T1–T3: [Issue #3](https://github.com/longliveenduro/merge-tracks/issues/3), [Issue #4](https://github.com/longliveenduro/merge-tracks/issues/4), [Issue #5](https://github.com/longliveenduro/merge-tracks/issues/5)), **M2** (T4–T6: [Issue #6](https://github.com/longliveenduro/merge-tracks/issues/6), [Issue #7](https://github.com/longliveenduro/merge-tracks/issues/7), [Issue #8](https://github.com/longliveenduro/merge-tracks/issues/8)) und **M3** (T7–T8: [Issue #9](https://github.com/longliveenduro/merge-tracks/issues/9), [Issue #10](https://github.com/longliveenduro/merge-tracks/issues/10)) sind abgeschlossen. Als Nächstes folgt Milestone **M4** mit der End-to-End Orchestrierung & dem CLI-MVP ([Issue #11](https://github.com/longliveenduro/merge-tracks/issues/11) / T9).
+> **Projektstatus:** Milestones **M1** (T1–T3: [Issue #3](https://github.com/longliveenduro/merge-tracks/issues/3), [Issue #4](https://github.com/longliveenduro/merge-tracks/issues/4), [Issue #5](https://github.com/longliveenduro/merge-tracks/issues/5)), **M2** (T4–T6: [Issue #6](https://github.com/longliveenduro/merge-tracks/issues/6), [Issue #7](https://github.com/longliveenduro/merge-tracks/issues/7), [Issue #8](https://github.com/longliveenduro/merge-tracks/issues/8)) und **M3** (T7–T8: [Issue #9](https://github.com/longliveenduro/merge-tracks/issues/9), [Issue #10](https://github.com/longliveenduro/merge-tracks/issues/10)) sind abgeschlossen; in Milestone **M4** ist das CLI-MVP mit End-to-End Orchestrierung (`--dry-run`, `--auto`, `--export-plan`, `--from-plan`, [Issue #11](https://github.com/longliveenduro/merge-tracks/issues/11) / T9) umgesetzt. Als Nächstes folgt der interaktive CLI-Review- & Editier-Modus ([Issue #12](https://github.com/longliveenduro/merge-tracks/issues/12) / T10).
 
 ## Kernfunktionen (geplant)
 
@@ -27,6 +27,21 @@ Zusätzlich für den späteren Bau der nativen Wayland-GUI (ab Milestone M5):
 - `libgtk-4-dev`
 - `libadwaita-1-dev`
 - `pkg-config`
+
+## CLI-Nutzung (MVP)
+
+```bash
+# Analyse ohne Schreibzugriff (vollständiger Plan + reproduzierbarer ffmpeg-Befehl)
+GEMINI_API_KEY=... cargo run -p merge-tracks-cli -- \
+  --dir ./kapitel-58 --doc "https://docs.google.com/document/d/<DOC_ID>/edit" --dry-run
+
+# Analyse inkl. Plan-Export und direktem Export (bricht bei Confidence::Low ab)
+GEMINI_API_KEY=... cargo run -p merge-tracks-cli -- \
+  --dir ./kapitel-58 --transcript-file ./buch.txt --export-plan ./plan.json --auto
+
+# Deterministischer Export aus gespeichertem Plan (ohne LLM-Aufruf / ohne API-Key)
+cargo run -p merge-tracks-cli -- --from-plan ./plan.json --output ./ausgabe.mp3
+```
 
 ## Dokumentation
 

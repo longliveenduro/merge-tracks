@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod ffmpeg;
 pub mod llm;
 pub mod model;
+pub mod pipeline;
 pub mod sanitize;
 pub mod snapper;
 pub mod transcript;
@@ -45,6 +46,12 @@ pub use llm::{
 pub use model::{
     AudioMetadata, BetweenTrackPause, Confidence, EncodingProfile, InternalSplit,
     MERGE_PLAN_SCHEMA_VERSION, MergePlan, ModelError, SilenceInterval, TrackInfo,
+};
+pub use pipeline::{
+    AnalysisOutcome, AnalyzeRequest, PipelineError, PipelineEvent, PipelineStage, PipelineWarning,
+    PlanFormat, RunExportRequest, TranscriptInput, UserConfigSource, analyze_and_build_plan,
+    analyze_with_config, export_validated_plan, load_merge_plan, load_pipeline_config,
+    prepare_plan_export, resolve_output_path, save_merge_plan, validate_plan_for_auto_export,
 };
 pub use sanitize::{
     MAX_FILENAME_BYTES, SanitizeError, is_safe_filename, safe_output_path, sanitize_filename,
@@ -101,6 +108,10 @@ pub enum CoreError {
     /// Fehler beim Parsen, Serialisieren oder Validieren eines `MergePlan`.
     #[error(transparent)]
     Model(#[from] model::ModelError),
+
+    /// Fehler in der End-to-End-Orchestrierungs-Pipeline.
+    #[error(transparent)]
+    Pipeline(#[from] pipeline::PipelineError),
 
     /// Fehler bei der Bereinigung eines Zieldateinamens.
     #[error(transparent)]
@@ -207,6 +218,18 @@ mod tests {
         let expected = model_err.to_string();
         let core_err = CoreError::from(model_err);
         assert!(matches!(core_err, CoreError::Model(_)));
+        assert_eq!(core_err.to_string(), expected);
+    }
+
+    #[test]
+    fn pipeline_error_converts_into_core_error() {
+        let pipeline_err = PipelineError::LowConfidenceSplitsBlocked {
+            count: 1,
+            details: vec!["Track 1".to_owned()],
+        };
+        let expected = pipeline_err.to_string();
+        let core_err = CoreError::from(pipeline_err);
+        assert!(matches!(core_err, CoreError::Pipeline(_)));
         assert_eq!(core_err.to_string(), expected);
     }
 
