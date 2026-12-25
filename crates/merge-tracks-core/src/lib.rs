@@ -5,8 +5,23 @@
 //! Silence-Snapping, LLM-Integration und `ffmpeg`-Export).
 
 pub mod config;
+pub mod discovery;
+pub mod model;
+pub mod sanitize;
 
 pub use config::{Config, ConfigError, ConfigOverrides, PromptContext};
+pub use discovery::{
+    DiscoveredTrack, DiscoveryError, DiscoveryResult, DiscoveryWarning, discover_cover,
+    discover_directory, parse_track_filename,
+};
+pub use model::{
+    AudioMetadata, BetweenTrackPause, Confidence, EncodingProfile, InternalSplit,
+    MERGE_PLAN_SCHEMA_VERSION, MergePlan, ModelError, SilenceInterval, TrackInfo,
+};
+pub use sanitize::{
+    MAX_FILENAME_BYTES, SanitizeError, is_safe_filename, safe_output_path, sanitize_filename,
+    sanitize_mp3_filename,
+};
 
 /// Anwendungsname für CLI, GUI und Logging.
 pub const APP_NAME: &str = "merge-tracks";
@@ -20,6 +35,18 @@ pub enum CoreError {
     /// Fehler beim Laden, Validieren oder Rendern der Konfiguration.
     #[error(transparent)]
     Config(#[from] config::ConfigError),
+
+    /// Fehler bei der Track- oder Cover-Erkennung.
+    #[error(transparent)]
+    Discovery(#[from] discovery::DiscoveryError),
+
+    /// Fehler beim Parsen, Serialisieren oder Validieren eines `MergePlan`.
+    #[error(transparent)]
+    Model(#[from] model::ModelError),
+
+    /// Fehler bei der Bereinigung eines Zieldateinamens.
+    #[error(transparent)]
+    Sanitize(#[from] sanitize::SanitizeError),
 
     /// Platzhalterfehler für noch nicht umgesetzte Module.
     #[error("Funktion noch nicht implementiert: {0}")]
@@ -62,6 +89,38 @@ mod tests {
         let expected = config_err.to_string();
         let core_err = CoreError::from(config_err);
         assert!(matches!(core_err, CoreError::Config(_)));
+        assert_eq!(core_err.to_string(), expected);
+    }
+
+    #[test]
+    fn discovery_error_converts_into_core_error() {
+        let discovery_err = DiscoveryError::NoTracksFound {
+            dir: std::path::PathBuf::from("audio"),
+        };
+        let expected = discovery_err.to_string();
+        let core_err = CoreError::from(discovery_err);
+        assert!(matches!(core_err, CoreError::Discovery(_)));
+        assert_eq!(core_err.to_string(), expected);
+    }
+
+    #[test]
+    fn model_error_converts_into_core_error() {
+        let model_err = ModelError::UnsupportedSchemaVersion {
+            found: 99,
+            supported: MERGE_PLAN_SCHEMA_VERSION,
+        };
+        let expected = model_err.to_string();
+        let core_err = CoreError::from(model_err);
+        assert!(matches!(core_err, CoreError::Model(_)));
+        assert_eq!(core_err.to_string(), expected);
+    }
+
+    #[test]
+    fn sanitize_error_converts_into_core_error() {
+        let sanitize_err = SanitizeError::EmptyFilename;
+        let expected = sanitize_err.to_string();
+        let core_err = CoreError::from(sanitize_err);
+        assert!(matches!(core_err, CoreError::Sanitize(_)));
         assert_eq!(core_err.to_string(), expected);
     }
 }

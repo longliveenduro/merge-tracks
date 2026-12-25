@@ -2,7 +2,7 @@
 
 **merge-tracks** ist ein in Rust entwickeltes Werkzeug für **Ubuntu 26.04 LTS (64-bit, Wayland)**, mit dem einzelne Hörbuch-MP3-Dateien (`track{i}.mp3`) automatisiert und kontextsensibel zu einem fertigen Kapitel-Track zusammengeführt werden – inklusive natürlicher Pausen **zwischen und innerhalb** der MP3-Dateien, eingebettetem Cover-Art und vollständigen ID3v2.3-Metadaten.
 
-> **Projektstatus:** Milestone **M1** läuft: Der 3-Crate-Rust-Workspace, die CI-Pipeline und die Komplexitäts-Gates ([Issue #3](https://github.com/longliveenduro/merge-tracks/issues/3) / T1) sowie die geschichtete TOML-Konfiguration und der validierende Prompt-Template-Renderer ([Issue #4](https://github.com/longliveenduro/merge-tracks/issues/4) / T2) sind umgesetzt. Als Nächstes folgen die Track-/Cover-Erkennung und das `MergePlan`-Domänenmodell ([Issue #5](https://github.com/longliveenduro/merge-tracks/issues/5) / T3).
+> **Projektstatus:** Milestone **M1** ist abgeschlossen: Der 3-Crate-Rust-Workspace, die CI-Pipeline und die Komplexitäts-Gates ([Issue #3](https://github.com/longliveenduro/merge-tracks/issues/3) / T1), die geschichtete TOML-Konfiguration samt Prompt-Template-Renderer ([Issue #4](https://github.com/longliveenduro/merge-tracks/issues/4) / T2) sowie die Track-/Cover-Erkennung, das `MergePlan`-Domänenmodell und der Dateinamen-Sanitizer ([Issue #5](https://github.com/longliveenduro/merge-tracks/issues/5) / T3) sind umgesetzt. Als Nächstes folgen Audio-Inspektion & Stille-Erkennung in Milestone **M2** ([Issue #6](https://github.com/longliveenduro/merge-tracks/issues/6) / T4) sowie parallel dazu der Transcript-Fetcher in Milestone **M3** ([Issue #9](https://github.com/longliveenduro/merge-tracks/issues/9) / T7).
 
 ## Kernfunktionen (geplant)
 
