@@ -1361,36 +1361,53 @@ size=N/A time=00:00:02.00 bitrate=N/A\r[silencedetect @ 0x1] silence_start: 1.5e
     }
 
     #[cfg(unix)]
+    fn write_executable_script(path: &Path, body: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 0755 \"$2\"",
+                "sh",
+                body,
+            ])
+            .arg(path)
+            .status()
+            .expect("spawn /bin/sh to write mock script");
+        assert!(status.success(), "writing mock script failed: {status}");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn check_availability_reports_missing_ffprobe_and_missing_encoder() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let fake_ffmpeg = dir.path().join("fake-ffmpeg");
-        std::fs::write(
+        write_executable_script(
             &fake_ffmpeg,
             "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo 'ffmpeg version mock'; else echo ' A....D aac AAC'; fi\n",
-        )
-        .expect("write fake ffmpeg");
-        let mut perms = std::fs::metadata(&fake_ffmpeg).expect("meta").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_ffmpeg, perms).expect("chmod");
+        );
 
         let tools_no_ffprobe = AudioTools::new(&fake_ffmpeg, "definitely-missing-ffprobe-xyz");
-        assert!(matches!(
-            tools_no_ffprobe.check_availability().await,
-            Err(AudioError::ToolNotFound {
-                tool: "ffprobe",
-                ..
-            })
-        ));
+        let res_no_ffprobe = tools_no_ffprobe.check_availability().await;
+        assert!(
+            matches!(
+                res_no_ffprobe,
+                Err(AudioError::ToolNotFound {
+                    tool: "ffprobe",
+                    ..
+                })
+            ),
+            "erwartet ToolNotFound für ffprobe, erhalten: {res_no_ffprobe:?}"
+        );
 
         let tools_no_encoder = AudioTools::new(&fake_ffmpeg, &fake_ffmpeg);
-        assert!(matches!(
-            tools_no_encoder.check_availability().await,
-            Err(AudioError::MissingEncoder {
-                encoder: "libmp3lame"
-            })
-        ));
+        let res_no_encoder = tools_no_encoder.check_availability().await;
+        assert!(
+            matches!(
+                res_no_encoder,
+                Err(AudioError::MissingEncoder {
+                    encoder: "libmp3lame"
+                })
+            ),
+            "erwartet MissingEncoder für libmp3lame, erhalten: {res_no_encoder:?}"
+        );
     }
 }

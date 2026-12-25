@@ -1142,7 +1142,7 @@ fn parse_microseconds_to_sec(raw: &str) -> Option<f64> {
         return None;
     }
     let value = raw.parse::<i64>().ok()?;
-    (value >= 0).then(|| value as f64 / 1_000_000.0)
+    (value >= 0).then_some(value as f64 / 1_000_000.0)
 }
 
 fn parse_clock_time_sec(raw: &str) -> Option<f64> {
