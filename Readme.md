@@ -1,0 +1,34 @@
+# merge-tracks
+
+**merge-tracks** ist ein in Rust entwickeltes Werkzeug für **Ubuntu 26.04 LTS (64-bit, Wayland)**, mit dem einzelne Hörbuch-MP3-Dateien (`track{i}.mp3`) automatisiert und kontextsensibel zu einem fertigen Kapitel-Track zusammengeführt werden – inklusive natürlicher Pausen **zwischen und innerhalb** der MP3-Dateien, eingebettetem Cover-Art und vollständigen ID3v2.3-Metadaten.
+
+> **Projektstatus:** Planungsphase abgeschlossen (Lösung von [Issue #1](https://github.com/longliveenduro/merge-tracks/issues/1)). Es existiert noch kein Produktivcode; die Umsetzung startet mit Milestone **M1** (Ticket **T1**: Rust-Workspace, CI-Pipeline & Komplexitäts-Gates).
+
+## Kernfunktionen (geplant)
+
+- **Multimodale Audio- & Transcript-Analyse:** Analyse der MP3-Tracks zusammen mit dem zugehörigen Kapitel-Ausschnitt aus einem Google Doc oder einer lokalen Textdatei über die Gemini API (Files API + Structured JSON Output).
+- **Austauschbares LLM-Backend:** Provider-agnostisches `LlmAnalyzer`-Trait für spätere Erweiterungen (weitere APIs oder lokales Alignment).
+- **Konfigurierbare Prompt-Templates:** Das Standard-Prompt aus Issue #1 ist vollständig über Konfigurationsdateien (TOML), CLI-Flags und später die GUI anpassbar.
+- **Exaktes Einrasten an Sprechpausen:** Lokale Audio-Inspektion (`ffprobe`) und Stille-Erkennung (`ffmpeg silencedetect`) rasten vom LLM vorgeschlagene Schnittpunkte exakt auf echte Stille-Täler ein; unsichere Stellen werden im Review markiert.
+- **Review- & Editier-Workflow + Vollautomatik:** Vor dem Rendern werden Track-Reihenfolge, interne/externe Pausen, ID3-Tags, Zieldateiname und der generierte `ffmpeg`-Befehl geprüft und bei Bedarf angepasst (`--auto` und `--dry-run` stehen ebenfalls bereit).
+- **Generalisierte `ffmpeg`-Pipeline:** Beliebig viele Tracks und beliebig viele interne Schnittpunkte mit variablen Pausenlängen, Mikro-Fades gegen Klickgeräusche, `cover.png`/`cover.jpg` als `attached_pic`, `libmp3lame` (320 kbit/s, `-write_xing 0`, `-id3v2_version 3`) sowie automatischem Track-Offset (z. B. `n+1`, wenn ein Vorwort Track 1 belegt).
+- **Architektur für CLI & Wayland-GUI:** Gemeinsame Rust-Core-Library (`merge-tracks-core`), schnelles CLI-MVP (`merge-tracks-cli`) und native Ubuntu-26.04-Wayland-GUI (`merge-tracks-gui` mit GTK4, Libadwaita und Relm4).
+
+## Systemvoraussetzungen (Ubuntu 26.04 LTS, 64-bit, Wayland)
+
+Basis (Core & CLI):
+
+- `rustc` und `cargo` (Rust Edition 2024; getestet auf Ubuntu 26.04 mit Rust `1.100.1`)
+- `ffmpeg` und `ffprobe` mit `libmp3lame`-Unterstützung (Ubuntu 26.04 liefert FFmpeg `8.0.1`)
+- API-Schlüssel für die Google Gemini API (`GEMINI_API_KEY`)
+
+Zusätzlich für den späteren Bau der nativen Wayland-GUI (ab Milestone M5):
+
+- `libgtk-4-dev`
+- `libadwaita-1-dev`
+- `pkg-config`
+
+## Dokumentation
+
+- [Architektur- und Umsetzungsplan (`docs/PLAN.md`)](docs/PLAN.md) – Technische Architektur, Datenfluss, `ffmpeg`-Filter-Graph-Konzept, Gemini-Integration, Sicherheits- & Teststrategie sowie Komplexitäts-Gates.
+- [Milestones, Roadmap und Abhängigkeiten (`docs/ROADMAP.md`)](docs/ROADMAP.md) – Übersicht der 5 Milestones (M1–M5), der 14 Folgetickets (T1–T14), Muss-/Sollte-Abhängigkeitsgraph und empfohlene Abarbeitungsreihenfolge.
