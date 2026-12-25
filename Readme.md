@@ -33,15 +33,15 @@ Zusätzlich für den späteren Bau der nativen Wayland-GUI (ab Milestone M5):
 ```bash
 # Interaktiver Standardmodus (Analyse -> Review/Editieren -> Export)
 GEMINI_API_KEY=... cargo run -p merge-tracks-cli -- \
-  --dir ./kapitel-58 --doc "https://docs.google.com/document/d/<DOC_ID>/edit"
+  -- --dir ~/Downloads --doc "https://docs.google.com/document/d/<DOC_ID>/edit"
 
 # Analyse ohne Schreibzugriff (vollständiger Plan + reproduzierbarer ffmpeg-Befehl)
 GEMINI_API_KEY=... cargo run -p merge-tracks-cli -- \
-  --dir ./kapitel-58 --doc "https://docs.google.com/document/d/<DOC_ID>/edit" --dry-run
+  -- --dir ~/Downloads --doc "https://docs.google.com/document/d/<DOC_ID>/edit" --dry-run
 
 # Analyse inkl. Plan-Export und direktem Export (bricht bei Confidence::Low ab)
 GEMINI_API_KEY=... cargo run -p merge-tracks-cli -- \
-  --dir ./kapitel-58 --transcript-file ./buch.txt --export-plan ./plan.json --auto
+  -- --dir ~/Downloads --transcript-file ./buch.txt --export-plan ./plan.json --auto
 
 # Deterministischer Export aus gespeichertem Plan (ohne LLM-Aufruf / ohne API-Key)
 cargo run -p merge-tracks-cli -- --from-plan ./plan.json --output ./ausgabe.mp3
