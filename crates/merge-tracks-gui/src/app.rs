@@ -187,7 +187,7 @@ impl SimpleComponent for App {
             set_default_height: 780,
             set_title: Some("merge-tracks"),
             #[watch]
-            set_css_classes: if model.drag_active { &["drop-active"] } else { &[] },
+            set_class_active: ("drop-active", model.drag_active),
 
             #[name = "toast_overlay"]
             adw::ToastOverlay {
@@ -688,7 +688,7 @@ impl App {
     }
 
     fn show_toast(&self, text: &str) {
-        self.toast_overlay.add_toast(adw::Toast::new(text));
+        self.toast_overlay.add_toast(build_toast(text));
     }
 }
 
@@ -720,6 +720,10 @@ fn attach_drop_target(window: &adw::ApplicationWindow, sender: &ComponentSender<
         true
     });
     window.add_controller(target);
+}
+
+fn build_toast(text: &str) -> adw::Toast {
+    adw::Toast::builder().title(text).use_markup(false).build()
 }
 
 fn worker_output_job_id(output: &WorkerOutput) -> u64 {
