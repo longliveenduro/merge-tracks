@@ -1,8 +1,10 @@
 [package]
 name = "merge-tracks-gui"
+description = "Native Ubuntu-Wayland-GUI (GTK4/Libadwaita) zum kontextsensiblen Zusammenführen von Hörbuch-MP3-Tracks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish = false
@@ -17,6 +19,35 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 tempfile.workspace = true
+
+[package.metadata.deb]
+name = "merge-tracks"
+maintainer = "Chris Wewerka <chris.wewerka@gmail.com>"
+copyright = "2026, Chris Wewerka <chris.wewerka@gmail.com>"
+license-file = ["../../LICENSE", "0"]
+section = "sound"
+priority = "optional"
+depends = "$auto, ffmpeg, libgtk-4-1, libadwaita-1-0"
+recommends = "gnome-keyring, xdg-desktop-portal-gtk, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-pipewire"
+extended-description = """\
+Führt einzelne Hörbuch-MP3-Dateien (track{i}.mp3) kontextsensibel zu einem
+fertigen Kapitel-Track zusammen – inklusive natürlicher Pausen zwischen und
+innerhalb der Dateien, eingebettetem Cover-Art und ID3v2.3-Metadaten.
+.
+Enthält sowohl das Kommandozeilenwerkzeug (merge-tracks) als auch die native
+Ubuntu-Wayland-Oberfläche auf Basis von GTK4, Libadwaita und Relm4
+(merge-tracks-gui) mit interaktivem Review-Editor, Audio-Vorschau,
+Desktop-Benachrichtigungen und sicherer API-Key-Speicherung im GNOME Keyring."""
+assets = [
+    ["target/release/merge-tracks-gui", "usr/bin/merge-tracks-gui", "755"],
+    ["target/release/merge-tracks", "usr/bin/merge-tracks", "755"],
+    ["../../data/io.github.longliveenduro.MergeTracks.desktop", "usr/share/applications/io.github.longliveenduro.MergeTracks.desktop", "644"],
+    ["../../data/io.github.longliveenduro.MergeTracks.metainfo.xml", "usr/share/metainfo/io.github.longliveenduro.MergeTracks.metainfo.xml", "644"],
+    ["../../data/icons/hicolor/scalable/apps/io.github.longliveenduro.MergeTracks.svg", "usr/share/icons/hicolor/scalable/apps/io.github.longliveenduro.MergeTracks.svg", "644"],
+    ["../../data/icons/hicolor/symbolic/apps/io.github.longliveenduro.MergeTracks-symbolic.svg", "usr/share/icons/hicolor/symbolic/apps/io.github.longliveenduro.MergeTracks-symbolic.svg", "644"],
+    ["../../Readme.md", "usr/share/doc/merge-tracks/Readme.md", "644"],
+    ["../../docs/PACKAGING.md", "usr/share/doc/merge-tracks/PACKAGING.md", "644"],
+]
 
 [lints]
 workspace = true

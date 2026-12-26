@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg-gradient" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3584e4"/>
+      <stop offset="100%" stop-color="#1c71d8"/>
+    </linearGradient>
+    <linearGradient id="top-sheen" x1="0" y1="12" x2="0" y2="68" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <!-- Bottom edge depth (GNOME HIG style) -->
+  <rect x="12" y="16" width="104" height="100" rx="24" fill="#1a5fb4"/>
+  <!-- Main squircle body -->
+  <rect x="12" y="12" width="104" height="100" rx="24" fill="url(#bg-gradient)"/>
+  <!-- Subtle top highlight -->
+  <rect x="12" y="12" width="104" height="56" rx="24" fill="url(#top-sheen)"/>
+  <!-- Left upper track capsule with waveform bars -->
+  <rect x="24" y="34" width="34" height="22" rx="11" fill="#ffffff" fill-opacity="0.95"/>
+  <rect x="31" y="41" width="3.5" height="8" rx="1.75" fill="#1c71d8"/>
+  <rect x="37.5" y="38" width="3.5" height="14" rx="1.75" fill="#1c71d8"/>
+  <rect x="44" y="40" width="3.5" height="10" rx="1.75" fill="#1c71d8"/>
+  <rect x="50.5" y="42.5" width="3.5" height="5" rx="1.75" fill="#1c71d8"/>
+  <!-- Left lower track capsule with waveform bars -->
+  <rect x="24" y="68" width="34" height="22" rx="11" fill="#ffffff" fill-opacity="0.95"/>
+  <rect x="31" y="76.5" width="3.5" height="5" rx="1.75" fill="#1c71d8"/>
+  <rect x="37.5" y="73" width="3.5" height="12" rx="1.75" fill="#1c71d8"/>
+  <rect x="44" y="75" width="3.5" height="8" rx="1.75" fill="#1c71d8"/>
+  <rect x="50.5" y="77" width="3.5" height="4" rx="1.75" fill="#1c71d8"/>
+  <!-- Merge connectors leading into central pause bar -->
+  <path d="M58 45 C65 45, 65 62, 71 62" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-opacity="0.92"/>
+  <path d="M58 79 C65 79, 65 62, 71 62" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-opacity="0.92"/>
+  <!-- Stylized natural pause bars -->
+  <rect x="74" y="47" width="4.5" height="30" rx="2.25" fill="#99c1f1"/>
+  <rect x="81.5" y="47" width="4.5" height="30" rx="2.25" fill="#99c1f1"/>
+  <!-- Merged chapter output track capsule -->
+  <rect x="90" y="47" width="16" height="30" rx="8" fill="#ffffff"/>
+  <path d="M95 56.5 L101.5 62 L95 67.5 Z" fill="#1c71d8"/>
+</svg>

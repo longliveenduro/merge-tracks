@@ -1,0 +1,18 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=merge-tracks
+GenericName=Audiobook Chapter Merger
+GenericName[de]=Hörbuch-Kapitel-Merger
+Comment=Merge audiobook MP3 tracks with context-aware pauses and ID3v2.3 tags
+Comment[de]=Hörbuch-MP3-Tracks mit kontextsensiblen Pausen und ID3v2.3-Tags zusammenführen
+Exec=merge-tracks-gui
+Icon=io.github.longliveenduro.MergeTracks
+Terminal=false
+Categories=AudioVideo;Audio;AudioVideoEditing;GTK;
+Keywords=audiobook;mp3;ffmpeg;id3;chapters;pause;merge;
+Keywords[de]=Hörbuch;MP3;FFmpeg;ID3;Kapitel;Pause;Zusammenführen;
+StartupNotify=true
+StartupWMClass=io.github.longliveenduro.MergeTracks
+SingleMainWindow=true
+X-GNOME-UsesNotifications=true

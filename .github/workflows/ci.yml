@@ -161,3 +161,71 @@ jobs:
           name: coverage-merge-tracks-core
           path: lcov.info
           retention-days: 14
+
+  packaging:
+    name: Desktop-Metadaten & .deb-Paket (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v7
+
+      - name: Rust-Toolchain einrichten
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust-Cache laden
+        uses: Swatinem/rust-cache@v2
+
+      - name: Desktop-Validierungs- und Build-Abhängigkeiten installieren
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream libgtk-4-dev libadwaita-1-dev pkg-config
+
+      - name: .desktop-Datei validieren
+        run: desktop-file-validate data/io.github.longliveenduro.MergeTracks.desktop
+
+      - name: AppStream-Metadaten validieren
+        run: appstreamcli validate --pedantic --strict --no-net data/io.github.longliveenduro.MergeTracks.metainfo.xml
+
+      - name: cargo-deb installieren
+        uses: taiki-e/install-action@cargo-deb
+
+      - name: Release-Binaries bauen und .deb-Paket erzeugen
+        run: |
+          cargo build --release -p merge-tracks-cli -p merge-tracks-gui
+          cargo deb -p merge-tracks-gui --no-build
+
+      - name: .deb-Inhalt, Abhängigkeiten und Dateibaum prüfen
+        run: |
+          DEB_FILE="$(ls -1t target/debian/merge-tracks_*.deb | head -n 1)"
+          INFO="$(dpkg-deb --info "${DEB_FILE}")"
+          CONTENTS="$(dpkg-deb --contents "${DEB_FILE}")"
+          echo "${INFO}"
+          echo "${CONTENTS}"
+          for expected in \
+            "Package: merge-tracks" \
+            "ffmpeg" \
+            "libgtk-4-1" \
+            "libadwaita-1-0" \
+            "gnome-keyring"; do
+            echo "${INFO}" | grep -q "${expected}" || { echo "Fehlend in .deb-Info: ${expected}"; exit 1; }
+          done
+          for expected in \
+            "./usr/bin/merge-tracks" \
+            "./usr/bin/merge-tracks-gui" \
+            "./usr/share/applications/io.github.longliveenduro.MergeTracks.desktop" \
+            "./usr/share/metainfo/io.github.longliveenduro.MergeTracks.metainfo.xml" \
+            "./usr/share/icons/hicolor/scalable/apps/io.github.longliveenduro.MergeTracks.svg" \
+            "./usr/share/icons/hicolor/symbolic/apps/io.github.longliveenduro.MergeTracks-symbolic.svg"; do
+            echo "${CONTENTS}" | grep -qF "${expected}" || { echo "Fehlend im .deb-Inhalt: ${expected}"; exit 1; }
+          done
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          dpkg-deb -x "${DEB_FILE}" "${TMP_DIR}"
+          appstreamcli validate-tree --no-net "${TMP_DIR}"
+
+      - name: .deb-Paket als Artefakt hochladen
+        uses: actions/upload-artifact@v7
+        with:
+          name: merge-tracks-deb-ubuntu
+          path: target/debian/merge-tracks_*.deb
+          retention-days: 14

@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use merge_tracks_core::{
     AnalysisOutcome, ApiKey, KeyringAvailability, PreviewOptions, RunExportRequest,
@@ -18,6 +18,7 @@ use relm4::{
 
 use crate::audio_preview::AudioPreviewPlayer;
 use crate::dialogs;
+use crate::notifications;
 use crate::review_state::{MetadataField, NewSplitDraft, PreviewKey, PreviewUiState, ReviewState};
 use crate::review_ui::{ReviewSectionWidgets, ReviewViewContext};
 use crate::state::{
@@ -254,6 +255,7 @@ pub struct App {
     last_summary: Option<PlanSummaryView>,
     last_error: Option<(String, String)>,
     last_exported_path: Option<PathBuf>,
+    active_export_started_at: Option<Instant>,
     preview_player: AudioPreviewPlayer,
     preview_ui: PreviewUiState,
     active_preview_id: Option<u64>,
@@ -358,6 +360,7 @@ impl SimpleComponent for App {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         relm4::set_global_css(APP_CSS);
+        gtk::Window::set_default_icon_name(crate::APP_ID);
         let (settings, config_warning) =
             GuiSettings::load_initial(&UserConfigSource::SystemDefault);
         let syncing = Rc::new(Cell::new(false));
@@ -387,6 +390,11 @@ impl SimpleComponent for App {
         model.banner_progress = widgets.banner_progress.clone();
         model.review_page = configure_view_stack(&widgets, &model.sections, &model.review_widgets);
         attach_drop_target(&root, &sender);
+        notifications::register_desktop_integration(
+            &relm4::main_application(),
+            &root,
+            sender.clone(),
+        );
         model.worker.emit(WorkerInput::CheckKeyring);
         model.sync_all_sections(&sender);
         ComponentParts { model, widgets }
@@ -441,6 +449,7 @@ impl App {
             last_summary: None,
             last_error: None,
             last_exported_path: None,
+            active_export_started_at: None,
             preview_player: AudioPreviewPlayer::default(),
             preview_ui: PreviewUiState::Idle,
             active_preview_id: None,
@@ -1026,6 +1035,8 @@ impl App {
             split_validation_mode: SplitValidationMode::AllowLowConfidence,
         };
         let job_id = self.allocate_job_id(OperationKind::Export);
+        self.active_export_started_at = Some(Instant::now());
+        notifications::withdraw_export_notification(&relm4::main_application());
         let job = ExportJob { job_id, request };
         self.worker.emit(WorkerInput::StartExport(Box::new(job)));
     }
@@ -1066,6 +1077,8 @@ impl App {
                     self.settings.overwrite,
                 );
                 self.last_exported_path = None;
+                self.active_export_started_at = None;
+                notifications::withdraw_export_notification(&relm4::main_application());
                 self.last_error = None;
                 self.review_state = Some(review);
                 self.view_stack.set_visible_child_name("review");
@@ -1109,6 +1122,8 @@ impl App {
             .mark_completed("Analyse abgeschlossen", summary.headline.clone());
         self.last_summary = Some(summary);
         self.last_exported_path = None;
+        self.active_export_started_at = None;
+        notifications::withdraw_export_notification(&relm4::main_application());
         self.review_state = Some(review);
         self.view_stack.set_visible_child_name("review");
         self.show_toast("MergePlan erstellt – im Review-Editor prüfen & exportieren.");
@@ -1120,11 +1135,23 @@ impl App {
         sender: &ComponentSender<App>,
     ) {
         self.active_job_id = None;
+        let elapsed = self
+            .active_export_started_at
+            .take()
+            .map_or(Duration::ZERO, |started| started.elapsed());
         let target = result.output_path.display().to_string();
         self.progress
             .mark_completed("Export abgeschlossen", target.clone());
         self.last_exported_path = Some(result.output_path.clone());
         self.show_toast(&format!("Audio exportiert: {target}"));
+        if notifications::should_send_export_notification(self.window.is_active(), elapsed) {
+            let content = notifications::build_export_notification_content(
+                &result.output_path,
+                result.expected_duration_sec,
+                elapsed,
+            );
+            notifications::send_export_completed_notification(&relm4::main_application(), &content);
+        }
         dialogs::show_export_completed_dialog(
             &self.window,
             &result.output_path,
@@ -1135,12 +1162,14 @@ impl App {
 
     fn finish_cancelled(&mut self) {
         self.active_job_id = None;
+        self.active_export_started_at = None;
         self.progress.mark_cancelled();
         self.show_toast("Vorgang abgebrochen.");
     }
 
     fn finish_failed(&mut self, title: String, detail: String) {
         self.active_job_id = None;
+        self.active_export_started_at = None;
         self.progress.mark_failed(&title);
         self.last_error = Some((title, detail));
     }

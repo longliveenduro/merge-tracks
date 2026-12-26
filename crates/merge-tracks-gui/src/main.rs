@@ -3,6 +3,7 @@
 mod app;
 mod audio_preview;
 mod dialogs;
+mod notifications;
 mod review_state;
 mod review_ui;
 mod state;
@@ -26,6 +27,7 @@ fn init_tracing() {
 
 fn main() {
     init_tracing();
+    relm4::gtk::glib::set_application_name("merge-tracks");
     let app = RelmApp::new(APP_ID);
     app.run::<app::App>(());
 }
