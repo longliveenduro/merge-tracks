@@ -26,6 +26,7 @@ pub use merge_tracks_core::read_env_api_key;
 const REDACTED_MARKER: &str = "[REDACTED]";
 const COVER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg"];
 const TRANSCRIPT_EXTENSIONS: &[&str] = &["txt", "md"];
+const PLAN_EXTENSIONS: &[&str] = &["json", "toml"];
 
 /// Herkunft bzw. Verfügbarkeit des Gemini-API-Schlüssels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,11 +330,13 @@ pub struct DropOutcome {
     pub cover_path: Option<PathBuf>,
     /// Übernommene lokale Transcript-Datei.
     pub transcript_path: Option<PathBuf>,
+    /// Übernommene `MergePlan`-Datei (`.json`/`.toml`).
+    pub plan_path: Option<PathBuf>,
     /// Verständliche Hinweise oder Warnungen zu abgelehnten/mehrdeutigen Einträgen.
     pub notices: Vec<String>,
 }
 
-/// Klassifiziert per Drag & Drop abgelegte Pfade (Ordner, MP3-Tracks, Cover, Transcript).
+/// Klassifiziert per Drag & Drop abgelegte Pfade (Ordner, MP3-Tracks, Cover, Transcript, Plan).
 #[must_use]
 pub fn classify_dropped_paths(paths: &[PathBuf]) -> DropOutcome {
     let mut outcome = DropOutcome::default();
@@ -341,14 +344,18 @@ pub fn classify_dropped_paths(paths: &[PathBuf]) -> DropOutcome {
     let mut mp3s = Vec::new();
     let mut covers = Vec::new();
     let mut transcripts = Vec::new();
+    let mut plans = Vec::new();
 
     for path in paths {
         sort_dropped_path(
             path,
-            &mut dirs,
-            &mut mp3s,
-            &mut covers,
-            &mut transcripts,
+            &mut DroppedBuckets {
+                dirs: &mut dirs,
+                mp3s: &mut mp3s,
+                covers: &mut covers,
+                transcripts: &mut transcripts,
+                plans: &mut plans,
+            },
             &mut outcome.notices,
         );
     }
@@ -366,31 +373,66 @@ pub fn classify_dropped_paths(paths: &[PathBuf]) -> DropOutcome {
         &mut outcome.transcript_path,
         &mut outcome.notices,
     );
+    apply_single_selection(
+        &plans,
+        "MergePlan-Dateien",
+        &mut outcome.plan_path,
+        &mut outcome.notices,
+    );
     outcome
 }
 
-fn sort_dropped_path(
-    path: &Path,
-    dirs: &mut Vec<PathBuf>,
-    mp3s: &mut Vec<PathBuf>,
-    covers: &mut Vec<PathBuf>,
-    transcripts: &mut Vec<PathBuf>,
-    notices: &mut Vec<String>,
-) {
+struct DroppedBuckets<'a> {
+    dirs: &'a mut Vec<PathBuf>,
+    mp3s: &'a mut Vec<PathBuf>,
+    covers: &'a mut Vec<PathBuf>,
+    transcripts: &'a mut Vec<PathBuf>,
+    plans: &'a mut Vec<PathBuf>,
+}
+
+fn sort_dropped_path(path: &Path, buckets: &mut DroppedBuckets<'_>, notices: &mut Vec<String>) {
     if path.is_dir() {
-        dirs.push(path.to_path_buf());
+        buckets.dirs.push(path.to_path_buf());
         return;
     }
     let ext = lowercase_extension(path);
-    match ext.as_deref() {
-        Some("mp3") => mp3s.push(path.to_path_buf()),
-        Some(e) if COVER_EXTENSIONS.contains(&e) => covers.push(path.to_path_buf()),
-        Some(e) if TRANSCRIPT_EXTENSIONS.contains(&e) => transcripts.push(path.to_path_buf()),
-        _ => notices.push(format!(
+    match classify_extension(ext.as_deref()) {
+        DroppedKind::Audio => buckets.mp3s.push(path.to_path_buf()),
+        DroppedKind::Cover => buckets.covers.push(path.to_path_buf()),
+        DroppedKind::Transcript => buckets.transcripts.push(path.to_path_buf()),
+        DroppedKind::Plan => buckets.plans.push(path.to_path_buf()),
+        DroppedKind::Unsupported => notices.push(format!(
             "Nicht unterstützt und ignoriert: '{}'",
             display_name(path)
         )),
     }
+}
+
+enum DroppedKind {
+    Audio,
+    Cover,
+    Transcript,
+    Plan,
+    Unsupported,
+}
+
+fn classify_extension(ext: Option<&str>) -> DroppedKind {
+    let Some(ext) = ext else {
+        return DroppedKind::Unsupported;
+    };
+    if ext == "mp3" {
+        return DroppedKind::Audio;
+    }
+    if COVER_EXTENSIONS.contains(&ext) {
+        return DroppedKind::Cover;
+    }
+    if TRANSCRIPT_EXTENSIONS.contains(&ext) {
+        return DroppedKind::Transcript;
+    }
+    if PLAN_EXTENSIONS.contains(&ext) {
+        return DroppedKind::Plan;
+    }
+    DroppedKind::Unsupported
 }
 
 fn apply_dropped_audio_dir(dirs: &[PathBuf], mp3s: &[PathBuf], outcome: &mut DropOutcome) {
@@ -1152,6 +1194,22 @@ mod tests {
                 .notices
                 .iter()
                 .any(|n| n.contains("unterschiedlichen Ordnern"))
+        );
+
+        let plan_json = dir_a.path().join("merge-plan.json");
+        let plan_toml = dir_a.path().join("merge-plan.toml");
+        fs::write(&plan_json, "{}").expect("json");
+        fs::write(&plan_toml, "").expect("toml");
+        let dropped_plans = classify_dropped_paths(&[plan_json.clone(), plan_toml]);
+        assert_eq!(
+            dropped_plans.plan_path.as_deref(),
+            Some(plan_json.as_path())
+        );
+        assert!(
+            dropped_plans
+                .notices
+                .iter()
+                .any(|n| n.contains("MergePlan-Dateien"))
         );
     }
 

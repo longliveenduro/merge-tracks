@@ -1,7 +1,10 @@
 //! Native Ubuntu-26.04-Wayland-GUI für `merge-tracks` (GTK4 + Libadwaita + Relm4).
 
 mod app;
+mod audio_preview;
 mod dialogs;
+mod review_state;
+mod review_ui;
 mod state;
 mod ui_sections;
 mod worker;

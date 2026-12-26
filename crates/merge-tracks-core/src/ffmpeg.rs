@@ -188,6 +188,13 @@ pub enum FfmpegError {
     /// Der abgeleitete Zieldateiname konnte nicht sicher bereinigt werden.
     #[error(transparent)]
     Sanitize(#[from] SanitizeError),
+
+    /// Das Ziel einer Audio-Vorschau ist ungültig (z. B. unbekannter Track oder fehlender Folgetrack).
+    #[error("Ungültiges Vorschau-Ziel: {reason}")]
+    InvalidPreviewTarget {
+        /// Verständliche Begründung.
+        reason: String,
+    },
 }
 
 /// Laufzeitoptionen für die Befehlserstellung und den Audio-Export.
@@ -712,7 +719,7 @@ impl<'a> GraphBuilder<'a> {
     }
 }
 
-fn validate_encoding_for_ffmpeg(encoding: &EncodingProfile) -> Result<(), FfmpegError> {
+pub(crate) fn validate_encoding_for_ffmpeg(encoding: &EncodingProfile) -> Result<(), FfmpegError> {
     if !is_valid_channel_layout(&encoding.channel_layout) {
         return Err(FfmpegError::InvalidEncodingParameter {
             field: "encoding.channel_layout",
@@ -811,7 +818,7 @@ fn format_atrim_filter(start: Option<f64>, end: Option<f64>) -> String {
     }
 }
 
-fn format_micro_fades(
+pub(crate) fn format_micro_fades(
     fade_sec: f64,
     seg_duration_sec: f64,
     fade_in: bool,
@@ -832,7 +839,7 @@ fn format_micro_fades(
     suffix
 }
 
-fn format_ffmpeg_seconds(value: f64) -> String {
+pub(crate) fn format_ffmpeg_seconds(value: f64) -> String {
     let normalized = if value == 0.0 { 0.0 } else { value };
     let formatted = format!("{normalized:.6}");
     let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
@@ -1038,7 +1045,7 @@ fn spawn_ffmpeg(binary: &Path, args: &[OsString]) -> Result<Child, FfmpegError> 
         .map_err(|source| map_spawn_error(binary, source))
 }
 
-fn map_spawn_error(binary: &Path, source: std::io::Error) -> FfmpegError {
+pub(crate) fn map_spawn_error(binary: &Path, source: std::io::Error) -> FfmpegError {
     if source.kind() == ErrorKind::NotFound {
         return FfmpegError::ToolNotFound {
             binary: binary.to_path_buf(),
@@ -1221,7 +1228,7 @@ fn is_shell_safe_byte(byte: u8) -> bool {
         )
 }
 
-fn truncate_stderr(bytes: &[u8]) -> String {
+pub(crate) fn truncate_stderr(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let trimmed = text.trim();
     if trimmed.chars().count() <= MAX_STDERR_SNIPPET_CHARS {

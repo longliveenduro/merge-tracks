@@ -12,6 +12,7 @@ pub mod keyring;
 pub mod llm;
 pub mod model;
 pub mod pipeline;
+pub mod preview;
 pub mod sanitize;
 pub mod snapper;
 pub mod transcript;
@@ -60,6 +61,10 @@ pub use pipeline::{
     PlanFormat, RunExportRequest, TranscriptInput, UserConfigSource, analyze_and_build_plan,
     analyze_with_config, export_validated_plan, load_merge_plan, load_pipeline_config,
     prepare_plan_export, resolve_output_path, save_merge_plan, validate_plan_for_auto_export,
+};
+pub use preview::{
+    DEFAULT_PREVIEW_WINDOW_SEC, PreviewClip, PreviewOptions, PreviewSpec, PreviewTarget,
+    build_preview_spec, render_preview_clip,
 };
 pub use sanitize::{
     MAX_FILENAME_BYTES, SanitizeError, is_safe_filename, safe_output_path, sanitize_filename,
