@@ -1,8 +1,10 @@
 [package]
 name = "merge-tracks-core"
+description = "Kernbibliothek für Track-Erkennung, Audio-Analyse, LLM-Integration, Silence-Snapping und FFmpeg-Export"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish = false

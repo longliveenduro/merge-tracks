@@ -1,8 +1,10 @@
 [package]
 name = "merge-tracks-cli"
+description = "CLI zum kontextsensiblen Zusammenführen von Hörbuch-MP3-Tracks mit Pausen, Cover und ID3v2.3-Tags"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish = false

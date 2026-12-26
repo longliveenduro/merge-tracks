@@ -2,7 +2,7 @@
 
 **merge-tracks** ist ein in Rust entwickeltes Werkzeug für **Ubuntu 26.04 LTS (64-bit, Wayland)**, mit dem einzelne Hörbuch-MP3-Dateien (`track{i}.mp3`) automatisiert und kontextsensibel zu einem fertigen Kapitel-Track zusammengeführt werden – inklusive natürlicher Pausen **zwischen und innerhalb** der MP3-Dateien, eingebettetem Cover-Art und vollständigen ID3v2.3-Metadaten.
 
-> **Projektstatus:** Milestones **M1** (T1–T3: [Issue #3](https://github.com/longliveenduro/merge-tracks/issues/3), [Issue #4](https://github.com/longliveenduro/merge-tracks/issues/4), [Issue #5](https://github.com/longliveenduro/merge-tracks/issues/5)), **M2** (T4–T6: [Issue #6](https://github.com/longliveenduro/merge-tracks/issues/6), [Issue #7](https://github.com/longliveenduro/merge-tracks/issues/7), [Issue #8](https://github.com/longliveenduro/merge-tracks/issues/8)), **M3** (T7–T8: [Issue #9](https://github.com/longliveenduro/merge-tracks/issues/9), [Issue #10](https://github.com/longliveenduro/merge-tracks/issues/10)) und **M4** (T9–T10: [Issue #11](https://github.com/longliveenduro/merge-tracks/issues/11), [Issue #12](https://github.com/longliveenduro/merge-tracks/issues/12) – End-to-End-Pipeline, `--dry-run`, `--auto`, interaktiver Review- & Editier-Modus, Plan-Import/Export) sind abgeschlossen. In Milestone **M5** sind das native Wayland-GUI-Grundgerüst mit GTK4, Libadwaita und Relm4 ([Issue #13](https://github.com/longliveenduro/merge-tracks/issues/13) / T11), die sichere API-Key-Speicherung im System-Keyring ([Issue #31](https://github.com/longliveenduro/merge-tracks/issues/31)) sowie der interaktive GUI-Review-Editor mit Pausen-/Metadaten-Bearbeitung und `±3 s`-Audio-Vorschau ([Issue #14](https://github.com/longliveenduro/merge-tracks/issues/14) / T12) umgesetzt. Als Nächstes folgen Desktop-Integration & Packaging ([Issue #15](https://github.com/longliveenduro/merge-tracks/issues/15) / T13).
+> **Projektstatus:** Milestones **M1** (T1–T3: [Issue #3](https://github.com/longliveenduro/merge-tracks/issues/3), [Issue #4](https://github.com/longliveenduro/merge-tracks/issues/4), [Issue #5](https://github.com/longliveenduro/merge-tracks/issues/5)), **M2** (T4–T6: [Issue #6](https://github.com/longliveenduro/merge-tracks/issues/6), [Issue #7](https://github.com/longliveenduro/merge-tracks/issues/7), [Issue #8](https://github.com/longliveenduro/merge-tracks/issues/8)), **M3** (T7–T8: [Issue #9](https://github.com/longliveenduro/merge-tracks/issues/9), [Issue #10](https://github.com/longliveenduro/merge-tracks/issues/10)) und **M4** (T9–T10: [Issue #11](https://github.com/longliveenduro/merge-tracks/issues/11), [Issue #12](https://github.com/longliveenduro/merge-tracks/issues/12) – End-to-End-Pipeline, `--dry-run`, `--auto`, interaktiver Review- & Editier-Modus, Plan-Import/Export) sind abgeschlossen. In Milestone **M5** sind das native Wayland-GUI-Grundgerüst mit GTK4, Libadwaita und Relm4 ([Issue #13](https://github.com/longliveenduro/merge-tracks/issues/13) / T11), die sichere API-Key-Speicherung im System-Keyring ([Issue #31](https://github.com/longliveenduro/merge-tracks/issues/31)), der interaktive GUI-Review-Editor mit Pausen-/Metadaten-Bearbeitung und `±3 s`-Audio-Vorschau ([Issue #14](https://github.com/longliveenduro/merge-tracks/issues/14) / T12) sowie die Ubuntu-26.04-Desktop-Integration, Benachrichtigungen und `.deb`-Paketierung ([Issue #15](https://github.com/longliveenduro/merge-tracks/issues/15) / T13) umgesetzt. Als Nächstes folgt die optionale Backend-Erweiterung ([Issue #16](https://github.com/longliveenduro/merge-tracks/issues/16) / T14).
 
 ## Kernfunktionen (geplant)
 
@@ -33,6 +33,38 @@ Zusätzlich für den Bau der nativen Wayland-GUI (`merge-tracks-gui`):
 sudo apt-get update && sudo apt-get install -y ffmpeg libgtk-4-dev libadwaita-1-dev pkg-config
 ```
 
+## Installation auf Ubuntu 26.04 LTS (.deb-Paket & GNOME-Starter)
+
+Das kombinierte `.deb`-Paket **`merge-tracks`** enthält CLI (`/usr/bin/merge-tracks`), native Wayland-GUI (`/usr/bin/merge-tracks-gui`), `.desktop`-Starter, SVG-Icons (scalable & symbolic) sowie AppStream-Metadaten (Details in [`docs/PACKAGING.md`](docs/PACKAGING.md)).
+
+### Über `.deb`-Paket bauen & installieren
+
+```bash
+# Build-Abhängigkeiten & cargo-deb installieren
+sudo apt-get update && sudo apt-get install -y ffmpeg libgtk-4-dev libadwaita-1-dev pkg-config desktop-file-utils appstream
+cargo install cargo-deb
+
+# Metadaten validieren, Release-Binaries bauen und .deb erzeugen
+./scripts/build-deb.sh
+
+# Paket inkl. Abhängigkeiten (ffmpeg, libgtk-4-1, libadwaita-1-0) & Empfehlungen (gnome-keyring) installieren
+sudo apt install ./target/debian/merge-tracks_0.1.0-1_amd64.deb
+```
+
+*(Alternativ lässt sich das fertige `.deb`-Artefakt `merge-tracks-deb-ubuntu` direkt aus dem CI-Job `packaging` herunterladen.)*
+
+### Benutzer-lokale Entwicklerinstallation (ohne `sudo`)
+
+```bash
+# Installiert CLI, GUI, .desktop-Datei, Icons & Metainfo nach ~/.local/
+./scripts/install-desktop.sh
+
+# Wieder entfernen
+./scripts/uninstall-desktop.sh
+```
+
+Danach steht **merge-tracks** mit eigenem App-Icon direkt im GNOME-Anwendungsstarter und Dock unter Ubuntu 26.04 Wayland zur Verfügung; API-Schlüssel werden über den GNOME Keyring (`oo7` / Freedesktop Secret Service, Fallback `GEMINI_API_KEY`) verwaltet.
+
 ## GUI-Nutzung (Ubuntu 26.04 Wayland)
 
 ```bash
@@ -46,6 +78,7 @@ cargo run -p merge-tracks-gui
 - **API-Key-Verwaltung (System-Keyring):** Priorität ist `GEMINI_API_KEY` > GUI-Sitzungsfeld (nur RAM) > System-Keyring. Das Passwortfeld bleibt bei gespeichertem Key leer; über **„Im Keyring speichern“** wird eine Eingabe validiert, dauerhaft gespeichert und danach aus Feld und RAM geleert, über **„Aus Keyring löschen“** wird der Eintrag entfernt.
 - **Drag & Drop:** Audio-Ordner, `track{i}.mp3`-Dateien (aus demselben Ordner), Cover-Bilder (`.png`/`.jpg`/`.jpeg`), Transcript-Dateien (`.txt`/`.md`) und gespeicherte `MergePlan`-Dateien (`.json`/`.toml`) direkt auf das Fenster ziehen.
 - **Native Portal-Dialoge:** Ordner-, Transcript-, Cover-, Ausgabedatei- sowie Plan-Laden-/Speichern-Dialoge laufen nativ über `xdg-desktop-portal` (`gtk::FileDialog`).
+- **Desktop-Benachrichtigungen:** Nach abgeschlossenem Export erscheint eine native GNOME-Benachrichtigung (inkl. Button **„Zielordner öffnen“**), sobald das Fenster nicht aktiv ist oder der Export mindestens **10 s** gedauert hat. Bei installierter `.desktop`-Datei oder in Sandboxen wird `gio::Notification` (XDG Notification Portal / `org.gtk.Notifications`) genutzt, bei direktem `cargo run` unter GNOME ohne Starter automatisch `notify-send`.
 - **Zweistufiger Workflow & Review-Editor (T12):** „Analysieren“ (oder „Plan laden…“) wechselt automatisch in den Tab **„Review & Export“**. Dort lassen sich alle Tracks, externen Pausen und internen Schnittpunkte ein-/ausschalten, per Slider/SpinButton anpassen, feinjustieren (`−0,5`/`−0,1`/`+0,1`/`+0,5 s` + „Einrasten“ auf Stille-Täler), hinzufügen/löschen und per **Audio-Vorschau (±3 s mit simulierter Pause)** direkt vorhören. ID3v2.3-Felder (`title`, `album`, `artist`, `album_artist`, `description`, `track`), Zieldateiname und `cover.png`/`cover.jpg` sind direkt editierbar; jede Änderung wird sofort im `MergePlan` übernommen, re-validiert und aktualisiert die Live-`ffmpeg`-Vorschau. Nach dem Export öffnet ein Bestätigungsdialog auf Wunsch direkt den Zielordner.
 
 ## CLI-Nutzung (MVP)
@@ -80,6 +113,7 @@ cargo run -p merge-tracks-cli -- --from-plan ./plan.json --review --output ./aus
 
 - [Architektur- und Umsetzungsplan (`docs/PLAN.md`)](docs/PLAN.md) – Technische Architektur, Datenfluss, `ffmpeg`-Filter-Graph-Konzept, Gemini-Integration, Sicherheits- & Teststrategie sowie Komplexitäts-Gates.
 - [Milestones, Roadmap und Abhängigkeiten (`docs/ROADMAP.md`)](docs/ROADMAP.md) – Übersicht der 5 Milestones (M1–M5), der 14 Folgetickets (T1–T14), Muss-/Sollte-Abhängigkeitsgraph und empfohlene Abarbeitungsreihenfolge.
+- [Paketierung & Desktop-Integration (`docs/PACKAGING.md`)](docs/PACKAGING.md) – `.deb`-Paketaufbau (`cargo-deb`), Abhängigkeiten, GNOME-Keyring-Integration, Benachrichtigungen und Installation auf Ubuntu 26.04 LTS.
 
 ## Entwicklung & Qualitätsprüfung
 
@@ -93,6 +127,11 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings -D clippy::cognitive_complexity
 lizard -l rust -C 8 crates/
 cargo llvm-cov --package merge-tracks-core
+
+# Desktop-Metadaten & Packaging prüfen
+desktop-file-validate data/io.github.longliveenduro.MergeTracks.desktop
+appstreamcli validate --pedantic --strict --no-net data/io.github.longliveenduro.MergeTracks.metainfo.xml
+./scripts/build-deb.sh
 
 # Headless-Prüfung nur für Core & CLI (ohne libgtk-4-dev / libadwaita-1-dev)
 cargo clippy --workspace --exclude merge-tracks-gui --all-targets -- -D warnings -D clippy::cognitive_complexity
