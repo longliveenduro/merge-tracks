@@ -48,6 +48,44 @@ pub const APP_CSS: &str = r#"
 .warning-badge {
     color: @warning_color;
 }
+.confidence-badge {
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-weight: 700;
+    font-size: 0.85em;
+}
+.confidence-high {
+    color: @success_color;
+    background-color: alpha(@success_color, 0.14);
+}
+.confidence-medium {
+    color: @warning_color;
+    background-color: alpha(@warning_color, 0.16);
+}
+.confidence-low {
+    color: @error_color;
+    background-color: alpha(@error_color, 0.18);
+}
+.split-row-low {
+    border-left: 3px solid @error_color;
+}
+.validation-card {
+    border: 1px solid alpha(@error_color, 0.45);
+    border-radius: 10px;
+    padding: 12px;
+    background-color: alpha(@error_color, 0.08);
+}
+.preview-bar {
+    border: 1px solid alpha(@accent_color, 0.35);
+    border-radius: 10px;
+    padding: 10px 12px;
+    background-color: alpha(@accent_color, 0.08);
+}
+.cover-frame {
+    border: 1px solid alpha(@window_fg_color, 0.16);
+    border-radius: 8px;
+    background-color: alpha(@card_bg_color, 0.7);
+}
 "#;
 
 /// Auswahl eines der sechs Pausen-Default-Felder.
@@ -468,7 +506,7 @@ fn build_drop_zone() -> gtk::Box {
     let icon = gtk::Image::from_icon_name("folder-music-symbolic");
     icon.set_pixel_size(32);
     let title = gtk::Label::builder()
-        .label("Audio-Ordner, track{i}.mp3, Cover oder Transcript hierher ziehen")
+        .label("Audio-Ordner, track{i}.mp3, Cover, Transcript oder MergePlan (.json/.toml) hierher ziehen")
         .css_classes(["heading"])
         .wrap(true)
         .justify(gtk::Justification::Center)
@@ -916,6 +954,9 @@ fn build_result_buttons(sender: &ComponentSender<App>) -> gtk::Box {
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
         .build();
+    let review_btn = suffix_button("Im Review-Editor öffnen", sender.clone(), || {
+        AppMsg::Action(ActionMsg::Job(JobAction::OpenReviewTab))
+    });
     let save_btn = suffix_button("Plan speichern…", sender.clone(), || {
         AppMsg::Dialog(DialogMsg::SavePlan)
     });
@@ -923,6 +964,7 @@ fn build_result_buttons(sender: &ComponentSender<App>) -> gtk::Box {
         AppMsg::Action(ActionMsg::Job(JobAction::RequestExport))
     });
     export_btn.add_css_class("suggested-action");
+    row.append(&review_btn);
     row.append(&save_btn);
     row.append(&export_btn);
     row
@@ -946,7 +988,7 @@ fn build_details_expander() -> (gtk::ListBox, gtk::TextBuffer) {
         .build();
     let expander = adw::ExpanderRow::builder()
         .title("Plan-Details & FFmpeg-Befehl")
-        .subtitle("Interaktiver Review-Editor folgt in Issue #14")
+        .subtitle("Vollständig bearbeitbar im Tab „Review & Export“")
         .use_markup(false)
         .build();
     expander.add_row(&scroller);
@@ -1039,19 +1081,19 @@ fn path_or_fallback(path: Option<&Path>, fallback: &str) -> String {
     path.map_or_else(|| fallback.to_owned(), |p| p.display().to_string())
 }
 
-fn read_buffer_text(buffer: &gtk::TextBuffer) -> String {
+pub(crate) fn read_buffer_text(buffer: &gtk::TextBuffer) -> String {
     buffer
         .text(&buffer.start_iter(), &buffer.end_iter(), false)
         .to_string()
 }
 
-fn with_sync_guard(guard: &Rc<Cell<bool>>, update: impl FnOnce()) {
+pub(crate) fn with_sync_guard(guard: &Rc<Cell<bool>>, update: impl FnOnce()) {
     guard.set(true);
     update();
     guard.set(false);
 }
 
-fn escape_markup_text(text: &str) -> String {
+pub(crate) fn escape_markup_text(text: &str) -> String {
     glib::markup_escape_text(text).to_string()
 }
 

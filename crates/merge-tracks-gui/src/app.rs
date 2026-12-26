@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use merge_tracks_core::{
-    AnalysisOutcome, ApiKey, KeyringAvailability, RunExportRequest, SplitValidationMode,
-    UserConfigSource, save_merge_plan,
+    AnalysisOutcome, ApiKey, KeyringAvailability, PreviewOptions, RunExportRequest,
+    SplitValidationMode, UserConfigSource, load_merge_plan, save_merge_plan,
 };
 use relm4::adw;
 use relm4::adw::prelude::*;
@@ -16,14 +16,19 @@ use relm4::{
     Component, ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent, WorkerController,
 };
 
+use crate::audio_preview::AudioPreviewPlayer;
 use crate::dialogs;
+use crate::review_state::{MetadataField, NewSplitDraft, PreviewKey, PreviewUiState, ReviewState};
+use crate::review_ui::{ReviewSectionWidgets, ReviewViewContext};
 use crate::state::{
     ApiKeyStatus, DiscoveryPreview, GuiSettings, OperationKind, PlanSummaryView, ProgressState,
     build_plan_summary, classify_dropped_paths, inspect_selected_directory, read_env_api_key,
     resolve_analysis_api_key_input, resolve_api_key_status, validate_prompt_live,
 };
 use crate::ui_sections::{APP_CSS, GuiSections, LlmViewState, PauseField};
-use crate::worker::{AnalysisJob, ExportJob, PipelineWorker, WorkerInput, WorkerOutput};
+use crate::worker::{
+    AnalysisJob, ExportJob, PipelineWorker, PreviewJob, WorkerInput, WorkerOutput,
+};
 
 /// Nachrichten zum Öffnen nativer `xdg-desktop-portal`-Dialoge.
 #[derive(Debug, Clone)]
@@ -38,6 +43,10 @@ pub enum DialogMsg {
     Output,
     /// Öffnet den Speichern-Dialog für den `MergePlan`.
     SavePlan,
+    /// Öffnet den Laden-Dialog für eine gespeicherte `MergePlan`-Datei.
+    LoadPlan,
+    /// Öffnet die Cover-Auswahl für den aktiven Review-Plan.
+    ReviewCover,
 }
 
 /// Nachrichten für Quell- und Zielpfade.
@@ -109,14 +118,74 @@ pub enum InputMsg {
 pub enum JobAction {
     /// Startet die Analyse-Pipeline.
     StartAnalysis,
-    /// Fordert den Export des aktuellen Plans an (prüft `Confidence::Low`).
+    /// Fordert den Export des aktuellen Plans an (öffnet Bestätigungsdialog).
     RequestExport,
-    /// Nutzer hat den Export trotz `Confidence::Low` ausdrücklich bestätigt.
-    ConfirmLowConfidenceExport,
+    /// Nutzer hat den Export im Bestätigungsdialog freigegeben.
+    ConfirmExport,
     /// Zielpfad für das Speichern des `MergePlan` wurde gewählt.
     SavePlanPathSelected(PathBuf),
+    /// Pfad einer zu ladenden `MergePlan`-Datei wurde gewählt.
+    LoadPlanPathSelected(PathBuf),
+    /// Wechselt auf den Tab „Review & Export“.
+    OpenReviewTab,
+    /// Wechselt auf den Tab „Vorbereitung“.
+    OpenSetupTab,
+    /// Öffnet den Zielordner für einen konkreten Dateipfad.
+    OpenOutputFolder(PathBuf),
+    /// Öffnet den Zielordner des zuletzt exportierten Kapitels.
+    OpenLastOutputFolder,
     /// Bricht den laufenden Hintergrund-Task sofort ab.
     CancelJob,
+}
+
+/// Nachrichten für den interaktiven GUI-Review-Editor.
+#[derive(Debug, Clone)]
+pub enum ReviewMsg {
+    /// Pause zwischen Tracks ein-/ausschalten.
+    ToggleBetweenPause(u32, bool),
+    /// Zusätzliche Dauer einer Pause zwischen Tracks setzen.
+    SetBetweenPauseDuration(u32, f64),
+    /// Begründung einer Pause zwischen Tracks aktualisieren.
+    SetBetweenPauseReason(u32, String),
+    /// Interne Split-Pause ein-/ausschalten.
+    ToggleSplit(u64, bool),
+    /// Zusätzliche Dauer eines internen Splits setzen.
+    SetSplitPauseDuration(u64, f64),
+    /// Zeitstempel eines internen Splits feinjustieren.
+    SetSplitTimestamp(u64, f64),
+    /// Zeitstempel eines internen Splits relativ verschieben.
+    NudgeSplitTimestamp(u64, f64),
+    /// Internen Split auf das beste Stille-Tal einrasten.
+    SnapSplitToSilence(u64),
+    /// Begründung eines internen Splits aktualisieren.
+    SetSplitReason(u64, String),
+    /// Neuen internen Split hinzufügen.
+    AddSplit(NewSplitDraft),
+    /// Internen Split löschen.
+    DeleteSplit(u64),
+    /// Ein ID3v2.3-Metadatenfeld ändern.
+    SetMetadata(MetadataField, String),
+    /// Zieldateinamen bearbeiten.
+    SetOutputFilename(String),
+    /// Cover-Bild im Review-Editor setzen.
+    CoverSelected(PathBuf),
+    /// Cover-Bild im Review-Editor entfernen.
+    ClearCover,
+    /// Überschreib-Schalter im Review-Editor umschalten.
+    SetOverwrite(bool),
+    /// Audio-Vorschau starten oder stoppen.
+    TogglePreview(PreviewKey),
+    /// Laufende/aktive Audio-Vorschau stoppen und schließen.
+    StopPreview,
+    /// Wiedergabe der aktiven Audio-Vorschau ist beendet.
+    PreviewEnded(u64),
+    /// Wiedergabefehler im `gtk::MediaFile`-Stream.
+    PreviewPlaybackError {
+        /// Zugehörige Anfrage-ID.
+        request_id: u64,
+        /// Fehlermeldung des Media-Backends.
+        detail: String,
+    },
 }
 
 /// Nachrichten für Fehlerkarte und Toasts.
@@ -153,6 +222,8 @@ pub enum AppMsg {
     Input(InputMsg),
     /// Benutzeraktion oder Benachrichtigung.
     Action(ActionMsg),
+    /// Bearbeitung oder Audio-Vorschau im Review-Editor.
+    Review(ReviewMsg),
     /// Rückmeldung aus dem asynchronen Hintergrund-Worker.
     Worker(WorkerOutput),
 }
@@ -162,7 +233,13 @@ pub enum AppMsg {
 pub struct App {
     window: adw::ApplicationWindow,
     toast_overlay: adw::ToastOverlay,
+    view_stack: adw::ViewStack,
+    review_page: adw::ViewStackPage,
     sections: GuiSections,
+    review_widgets: ReviewSectionWidgets,
+    banner_bar: gtk::Box,
+    banner_label: gtk::Label,
+    banner_progress: gtk::ProgressBar,
     syncing: Rc<Cell<bool>>,
     pulsing: Rc<Cell<bool>>,
     pulse_timer_active: Rc<Cell<bool>>,
@@ -173,9 +250,14 @@ pub struct App {
     progress: ProgressState,
     active_job_id: Option<u64>,
     next_job_id: u64,
-    last_outcome: Option<AnalysisOutcome>,
+    review_state: Option<ReviewState>,
     last_summary: Option<PlanSummaryView>,
     last_error: Option<(String, String)>,
+    last_exported_path: Option<PathBuf>,
+    preview_player: AudioPreviewPlayer,
+    preview_ui: PreviewUiState,
+    active_preview_id: Option<u64>,
+    next_preview_id: u64,
     drag_active: bool,
     keyring_availability: Option<KeyringAvailability>,
     keyring_busy: bool,
@@ -190,8 +272,8 @@ impl SimpleComponent for App {
     view! {
         #[name = "window"]
         adw::ApplicationWindow {
-            set_default_width: 960,
-            set_default_height: 780,
+            set_default_width: 1040,
+            set_default_height: 820,
             set_title: Some("merge-tracks"),
             #[watch]
             set_class_active: ("drop-active", model.drag_active),
@@ -200,17 +282,23 @@ impl SimpleComponent for App {
             adw::ToastOverlay {
                 adw::ToolbarView {
                     add_top_bar = &adw::HeaderBar {
+                        #[name = "view_switcher"]
                         #[wrap(Some)]
-                        set_title_widget = &adw::WindowTitle::new(
-                            "merge-tracks",
-                            "Hörbuch-MP3s zusammenführen",
-                        ),
+                        set_title_widget = &adw::ViewSwitcher {
+                            set_policy: adw::ViewSwitcherPolicy::Wide,
+                        },
                         pack_start = &gtk::Button {
                             set_label: "Analysieren",
                             add_css_class: "suggested-action",
                             #[watch]
                             set_sensitive: model.can_start_analysis(),
                             connect_clicked => AppMsg::Action(ActionMsg::Job(JobAction::StartAnalysis)),
+                        },
+                        pack_start = &gtk::Button {
+                            set_label: "Plan laden…",
+                            #[watch]
+                            set_sensitive: !model.is_busy(),
+                            connect_clicked => AppMsg::Dialog(DialogMsg::LoadPlan),
                         },
                         pack_end = &gtk::Button {
                             set_label: "Abbrechen",
@@ -228,17 +316,35 @@ impl SimpleComponent for App {
                     },
 
                     #[wrap(Some)]
-                    set_content = &gtk::ScrolledWindow {
-                        set_hscrollbar_policy: gtk::PolicyType::Never,
-                        adw::Clamp {
-                            set_maximum_size: 860,
-                            set_tightening_threshold: 640,
-                            #[name = "content_box"]
-                            gtk::Box {
-                                set_orientation: gtk::Orientation::Vertical,
-                                set_spacing: 20,
-                                set_margin_all: 20,
-                            }
+                    set_content = &gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+
+                        #[name = "banner_bar"]
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 12,
+                            set_margin_top: 8,
+                            set_margin_bottom: 8,
+                            set_margin_start: 16,
+                            set_margin_end: 16,
+                            set_visible: false,
+                            #[name = "banner_label"]
+                            gtk::Label {
+                                set_halign: gtk::Align::Start,
+                                set_hexpand: true,
+                                set_ellipsize: gtk::pango::EllipsizeMode::End,
+                            },
+                            #[name = "banner_progress"]
+                            gtk::ProgressBar {
+                                set_width_request: 220,
+                                set_valign: gtk::Align::Center,
+                                set_show_text: true,
+                            },
+                        },
+
+                        #[name = "view_stack"]
+                        adw::ViewStack {
+                            set_vexpand: true,
                         }
                     }
                 }
@@ -256,32 +362,45 @@ impl SimpleComponent for App {
             GuiSettings::load_initial(&UserConfigSource::SystemDefault);
         let syncing = Rc::new(Cell::new(false));
         let sections = GuiSections::build(&sender, &syncing);
+        let review_widgets = ReviewSectionWidgets::build(&sender, &syncing);
         let worker = PipelineWorker::builder()
             .detach_worker(())
             .forward(sender.input_sender(), AppMsg::Worker);
 
-        let mut model = Self::new(root.clone(), sections, syncing, worker, settings);
+        let mut model = Self::new(
+            root.clone(),
+            sections,
+            review_widgets,
+            syncing,
+            worker,
+            settings,
+        );
         model.last_error =
             config_warning.map(|detail| ("Hinweis zur Konfiguration".to_owned(), detail));
         model.prompt_error = validate_prompt_live(&model.settings.prompt_template).err();
 
         let widgets = view_output!();
         model.toast_overlay = widgets.toast_overlay.clone();
-        model.sections.append_to(&widgets.content_box);
+        model.view_stack = widgets.view_stack.clone();
+        model.banner_bar = widgets.banner_bar.clone();
+        model.banner_label = widgets.banner_label.clone();
+        model.banner_progress = widgets.banner_progress.clone();
+        model.review_page = configure_view_stack(&widgets, &model.sections, &model.review_widgets);
         attach_drop_target(&root, &sender);
         model.worker.emit(WorkerInput::CheckKeyring);
-        model.sync_all_sections();
+        model.sync_all_sections(&sender);
         ComponentParts { model, widgets }
     }
 
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
         match msg {
-            AppMsg::Dialog(dialog_msg) => self.handle_dialog(dialog_msg, sender),
+            AppMsg::Dialog(dialog_msg) => self.handle_dialog(dialog_msg, sender.clone()),
             AppMsg::Input(input_msg) => self.handle_input(input_msg),
-            AppMsg::Action(action_msg) => self.handle_action(action_msg, sender),
-            AppMsg::Worker(output) => self.handle_worker_output(output),
+            AppMsg::Action(action_msg) => self.handle_action(action_msg, sender.clone()),
+            AppMsg::Review(review_msg) => self.handle_review_msg(review_msg),
+            AppMsg::Worker(output) => self.handle_worker_output(output, &sender),
         }
-        self.sync_all_sections();
+        self.sync_all_sections(&sender);
         self.ensure_pulse_timer();
     }
 }
@@ -290,14 +409,24 @@ impl App {
     fn new(
         window: adw::ApplicationWindow,
         sections: GuiSections,
+        review_widgets: ReviewSectionWidgets,
         syncing: Rc<Cell<bool>>,
         worker: WorkerController<PipelineWorker>,
         settings: GuiSettings,
     ) -> Self {
+        let view_stack = adw::ViewStack::new();
+        let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let review_page = view_stack.add_titled(&placeholder, Some("placeholder"), "Review");
         Self {
             window,
             toast_overlay: adw::ToastOverlay::new(),
+            view_stack,
+            review_page,
             sections,
+            review_widgets,
+            banner_bar: gtk::Box::new(gtk::Orientation::Horizontal, 8),
+            banner_label: gtk::Label::new(None),
+            banner_progress: gtk::ProgressBar::new(),
             syncing,
             pulsing: Rc::new(Cell::new(false)),
             pulse_timer_active: Rc::new(Cell::new(false)),
@@ -308,9 +437,14 @@ impl App {
             progress: ProgressState::default(),
             active_job_id: None,
             next_job_id: 1,
-            last_outcome: None,
+            review_state: None,
             last_summary: None,
             last_error: None,
+            last_exported_path: None,
+            preview_player: AudioPreviewPlayer::default(),
+            preview_ui: PreviewUiState::Idle,
+            active_preview_id: None,
+            next_preview_id: 1,
             drag_active: false,
             keyring_availability: None,
             keyring_busy: false,
@@ -326,7 +460,11 @@ impl App {
     }
 
     fn can_export(&self) -> bool {
-        !self.is_busy() && self.last_outcome.is_some()
+        !self.is_busy()
+            && self
+                .review_state
+                .as_ref()
+                .is_some_and(ReviewState::can_export)
     }
 
     fn current_api_key_status(&self) -> ApiKeyStatus {
@@ -339,9 +477,19 @@ impl App {
     }
 
     fn handle_dialog(&self, msg: DialogMsg, sender: ComponentSender<Self>) {
-        let initial_dir = self.settings.audio_dir.as_deref();
+        let initial_dir = self
+            .review_state
+            .as_ref()
+            .map(|r| r.default_output_dir.as_path())
+            .or(self.settings.audio_dir.as_deref());
         match msg {
-            DialogMsg::Folder => dialogs::choose_audio_folder(&self.window, initial_dir, sender),
+            DialogMsg::Folder => {
+                dialogs::choose_audio_folder(
+                    &self.window,
+                    self.settings.audio_dir.as_deref(),
+                    sender,
+                );
+            }
             DialogMsg::Transcript => {
                 dialogs::choose_transcript_file(&self.window, initial_dir, sender);
             }
@@ -351,12 +499,17 @@ impl App {
                 dialogs::choose_output_file(&self.window, initial_dir, &name, sender);
             }
             DialogMsg::SavePlan => {
-                dialogs::choose_save_plan_file(
-                    &self.window,
-                    initial_dir,
-                    "merge-plan.json",
-                    sender,
+                let name = self.review_state.as_ref().map_or_else(
+                    || "merge-plan.json".to_owned(),
+                    ReviewState::suggested_plan_filename,
                 );
+                dialogs::choose_save_plan_file(&self.window, initial_dir, &name, sender);
+            }
+            DialogMsg::LoadPlan => {
+                dialogs::choose_load_plan_file(&self.window, initial_dir, sender)
+            }
+            DialogMsg::ReviewCover => {
+                dialogs::choose_review_cover_file(&self.window, initial_dir, sender);
             }
         }
     }
@@ -390,12 +543,26 @@ impl App {
 
     fn handle_config_msg(&mut self, msg: ConfigMsg) {
         match msg {
-            ConfigMsg::OutputPathSelected(path) => self.settings.output_override = Some(path),
+            ConfigMsg::OutputPathSelected(path) => self.apply_output_override(path),
             ConfigMsg::ClearOutput => self.settings.output_override = None,
-            ConfigMsg::SetOverwrite(flag) => self.settings.overwrite = flag,
+            ConfigMsg::SetOverwrite(flag) => self.apply_overwrite(flag),
             ConfigMsg::SessionApiKeyChanged(value) => self.settings.session_api_key = value,
             ConfigMsg::ModelChanged(model) => self.settings.llm_model = model,
             other => self.handle_keyring_or_template_msg(other),
+        }
+    }
+
+    fn apply_output_override(&mut self, path: PathBuf) {
+        self.settings.output_override = Some(path.clone());
+        if let Some(review) = &mut self.review_state {
+            review.set_output_path_override(path);
+        }
+    }
+
+    fn apply_overwrite(&mut self, flag: bool) {
+        self.settings.overwrite = flag;
+        if let Some(review) = &mut self.review_state {
+            review.set_overwrite(flag);
         }
     }
 
@@ -432,9 +599,29 @@ impl App {
         match action {
             JobAction::StartAnalysis => self.start_analysis(),
             JobAction::RequestExport => self.request_export(sender),
-            JobAction::ConfirmLowConfidenceExport => self.start_export(),
+            JobAction::ConfirmExport => self.start_export(),
             JobAction::SavePlanPathSelected(path) => self.save_current_plan(&path),
+            JobAction::LoadPlanPathSelected(path) => self.load_plan_from_path(&path),
+            other => self.handle_navigation_or_cancel(other, sender),
+        }
+    }
+
+    fn handle_navigation_or_cancel(&mut self, action: JobAction, sender: ComponentSender<Self>) {
+        match action {
+            JobAction::OpenReviewTab => self.view_stack.set_visible_child_name("review"),
+            JobAction::OpenSetupTab => self.view_stack.set_visible_child_name("setup"),
+            JobAction::OpenOutputFolder(path) => {
+                dialogs::open_containing_folder(&self.window, &path, sender);
+            }
+            JobAction::OpenLastOutputFolder => self.open_last_output_folder(sender),
             JobAction::CancelJob => self.cancel_job(),
+            _ => {}
+        }
+    }
+
+    fn open_last_output_folder(&self, sender: ComponentSender<Self>) {
+        if let Some(path) = self.last_exported_path.clone() {
+            dialogs::open_containing_folder(&self.window, &path, sender);
         }
     }
 
@@ -446,21 +633,191 @@ impl App {
         }
     }
 
-    fn handle_worker_output(&mut self, output: WorkerOutput) {
+    fn handle_review_msg(&mut self, msg: ReviewMsg) {
+        if self.handle_preview_msg(&msg) {
+            return;
+        }
+        let outcome = self.apply_review_edit(msg);
+        self.apply_review_outcome(outcome);
+    }
+
+    fn apply_review_edit(&mut self, msg: ReviewMsg) -> ReviewEditOutcome {
+        let Some(review) = &mut self.review_state else {
+            return ReviewEditOutcome::default();
+        };
+        let mut out = ReviewEditOutcome::default();
+        match msg {
+            ReviewMsg::ToggleBetweenPause(idx, enabled) => {
+                review.set_between_pause_enabled(idx, enabled);
+                out.stop_key = Some(PreviewKey::BetweenTrack(idx));
+            }
+            ReviewMsg::SetBetweenPauseDuration(idx, dur) => {
+                review.set_between_pause_duration(idx, dur);
+                out.stop_key = Some(PreviewKey::BetweenTrack(idx));
+            }
+            ReviewMsg::SetBetweenPauseReason(idx, reason) => {
+                review.set_between_pause_reason(idx, reason);
+            }
+            other => apply_split_or_meta_edit(review, other, &mut out, &mut self.settings),
+        }
+        out
+    }
+
+    fn apply_review_outcome(&mut self, outcome: ReviewEditOutcome) {
+        if let Some(key) = outcome.stop_key
+            && self.preview_ui.key() == Some(key)
+        {
+            self.stop_preview();
+        }
+        if let Some(text) = outcome.toast {
+            self.show_toast(&text);
+        }
+        if let Some(err) = outcome.error {
+            self.last_error = Some(err);
+        }
+    }
+
+    fn handle_preview_msg(&mut self, msg: &ReviewMsg) -> bool {
+        match msg {
+            ReviewMsg::TogglePreview(key) => self.toggle_preview(*key),
+            ReviewMsg::StopPreview => self.stop_preview(),
+            ReviewMsg::PreviewEnded(request_id) => self.mark_preview_ended(*request_id),
+            ReviewMsg::PreviewPlaybackError { request_id, detail } => {
+                self.mark_preview_error(*request_id, detail);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn mark_preview_ended(&mut self, request_id: u64) {
+        if self.active_preview_id != Some(request_id) {
+            return;
+        }
+        if let PreviewUiState::Playing {
+            key,
+            label,
+            duration_sec,
+        } = self.preview_ui.clone()
+        {
+            self.preview_ui = PreviewUiState::Ready {
+                key,
+                label,
+                duration_sec,
+            };
+        }
+    }
+
+    fn mark_preview_error(&mut self, request_id: u64, detail: &str) {
+        if self.active_preview_id != Some(request_id) {
+            return;
+        }
+        self.stop_preview();
+        self.last_error = Some((
+            "Audio-Vorschau konnte nicht abgespielt werden".to_owned(),
+            detail.to_owned(),
+        ));
+    }
+
+    fn toggle_preview(&mut self, key: PreviewKey) {
+        if self.preview_ui.is_active_for(key) {
+            self.stop_preview();
+            return;
+        }
+        let Some(review) = &self.review_state else {
+            return;
+        };
+        let (target, label) = match review.build_preview_target(key) {
+            Ok(pair) => pair,
+            Err(detail) => {
+                self.last_error = Some(("Audio-Vorschau nicht möglich".to_owned(), detail));
+                return;
+            }
+        };
+        let plan = review.plan.clone();
+        let options = PreviewOptions::from_encoding(&review.plan.encoding);
+        self.stop_preview();
+        let request_id = self.next_preview_id;
+        self.next_preview_id = self.next_preview_id.saturating_add(1);
+        self.active_preview_id = Some(request_id);
+        self.preview_ui = PreviewUiState::Rendering { key, label };
+        self.worker
+            .emit(WorkerInput::RenderPreview(Box::new(PreviewJob {
+                request_id,
+                key,
+                plan,
+                target,
+                options,
+            })));
+    }
+
+    fn stop_preview(&mut self) {
+        self.active_preview_id = None;
+        self.preview_ui = PreviewUiState::Idle;
+        self.worker.emit(WorkerInput::CancelPreview);
+        self.preview_player.stop();
+        self.review_widgets.attach_media_stream(None);
+    }
+
+    fn handle_worker_output(&mut self, output: WorkerOutput, sender: &ComponentSender<App>) {
         if self.handle_keyring_output(&output) {
             return;
+        }
+        match output {
+            WorkerOutput::PreviewReady {
+                request_id,
+                key,
+                clip,
+            } => {
+                self.finish_preview_ready(request_id, key, *clip, sender);
+                return;
+            }
+            WorkerOutput::PreviewFailed {
+                request_id, detail, ..
+            } => {
+                if self.active_preview_id == Some(request_id) {
+                    self.stop_preview();
+                    self.last_error = Some(("Audio-Vorschau fehlgeschlagen".to_owned(), detail));
+                }
+                return;
+            }
+            _ => {}
         }
         if worker_output_job_id(&output) != self.active_job_id || self.active_job_id.is_none() {
             return;
         }
-        self.dispatch_job_output(output);
+        self.dispatch_job_output(output, sender);
     }
 
-    fn dispatch_job_output(&mut self, output: WorkerOutput) {
+    fn finish_preview_ready(
+        &mut self,
+        request_id: u64,
+        key: PreviewKey,
+        clip: merge_tracks_core::PreviewClip,
+        sender: &ComponentSender<App>,
+    ) {
+        if self.active_preview_id != Some(request_id) {
+            return;
+        }
+        let duration_sec = clip.total_duration_sec();
+        let label = match &self.preview_ui {
+            PreviewUiState::Rendering { label, .. } => label.clone(),
+            _ => String::new(),
+        };
+        let media = self.preview_player.play(request_id, clip, sender);
+        self.review_widgets.attach_media_stream(Some(&media));
+        self.preview_ui = PreviewUiState::Playing {
+            key,
+            label,
+            duration_sec,
+        };
+    }
+
+    fn dispatch_job_output(&mut self, output: WorkerOutput, sender: &ComponentSender<App>) {
         match output {
             WorkerOutput::PipelineEvent { event, .. } => self.progress.apply_event(&event),
             WorkerOutput::AnalysisCompleted { outcome, .. } => self.finish_analysis(*outcome),
-            WorkerOutput::ExportCompleted { result, .. } => self.finish_export(result),
+            WorkerOutput::ExportCompleted { result, .. } => self.finish_export(result, sender),
             WorkerOutput::Cancelled { .. } => self.finish_cancelled(),
             WorkerOutput::Failed { title, detail, .. } => self.finish_failed(title, detail),
             _ => {}
@@ -558,6 +915,9 @@ impl App {
         if let Some(transcript) = outcome.transcript_path {
             self.settings.transcript_source = transcript.display().to_string();
         }
+        if let Some(plan_path) = outcome.plan_path {
+            self.load_plan_from_path(&plan_path);
+        }
         for notice in outcome.notices {
             self.show_toast(&notice);
         }
@@ -621,37 +981,47 @@ impl App {
     }
 
     fn request_export(&mut self, sender: ComponentSender<Self>) {
-        let Some(summary) = &self.last_summary else {
+        let Some(review) = &self.review_state else {
             return;
         };
-        if summary.low_confidence_count > 0 {
-            dialogs::confirm_low_confidence_export(
-                &self.window,
-                summary.low_confidence_count,
-                &summary.low_confidence_details,
-                sender,
-            );
+        if !review.can_export() {
+            self.last_error = Some((
+                "Export nicht möglich".to_owned(),
+                review.validation_errors.join("\n"),
+            ));
             return;
         }
-        self.start_export();
+        if let Some(info) = review.export_dialog_info() {
+            dialogs::confirm_export_dialog(&self.window, &info, sender);
+        }
     }
 
     fn start_export(&mut self) {
-        let Some(outcome) = &self.last_outcome else {
+        let Some(review) = &self.review_state else {
             return;
         };
-        let mut export_options = merge_tracks_core::ExportOptions::default();
-        export_options = export_options.with_overwrite(self.settings.overwrite);
-        let output_path = self
-            .settings
-            .output_override
-            .clone()
-            .filter(|path| !path.is_dir())
-            .unwrap_or_else(|| outcome.output_path.clone());
+        let plan = match review.sanitized_plan_for_io() {
+            Ok(plan) => plan,
+            Err(detail) => {
+                self.last_error = Some(("Export nicht möglich".to_owned(), detail));
+                return;
+            }
+        };
+        let Some(output_path) = review.resolved_output_path.clone() else {
+            self.last_error = Some((
+                "Export nicht möglich".to_owned(),
+                "Es konnte kein gültiger Ausgabepfad ermittelt werden.".to_owned(),
+            ));
+            return;
+        };
+        let overwrite = review.overwrite;
+        let config = review.config.clone();
+        self.stop_preview();
+        let export_options = merge_tracks_core::ExportOptions::default().with_overwrite(overwrite);
         let request = RunExportRequest {
-            plan: outcome.plan.clone(),
+            plan,
             output_path,
-            config: outcome.config.clone(),
+            config,
             export_options,
             split_validation_mode: SplitValidationMode::AllowLowConfidence,
         };
@@ -661,10 +1031,17 @@ impl App {
     }
 
     fn save_current_plan(&mut self, path: &std::path::Path) {
-        let Some(outcome) = &self.last_outcome else {
+        let Some(review) = &self.review_state else {
             return;
         };
-        match save_merge_plan(&outcome.plan, path) {
+        let plan = match review.sanitized_plan_for_io() {
+            Ok(plan) => plan,
+            Err(detail) => {
+                self.last_error = Some(("Plan konnte nicht gespeichert werden".to_owned(), detail));
+                return;
+            }
+        };
+        match save_merge_plan(&plan, path) {
             Ok(format) => self.show_toast(&format!(
                 "MergePlan ({format:?}) gespeichert: {}",
                 path.display()
@@ -672,6 +1049,31 @@ impl App {
             Err(err) => {
                 self.last_error = Some((
                     "Plan konnte nicht gespeichert werden".to_owned(),
+                    err.to_string(),
+                ));
+            }
+        }
+    }
+
+    fn load_plan_from_path(&mut self, path: &std::path::Path) {
+        match load_merge_plan(path) {
+            Ok(plan) => {
+                self.stop_preview();
+                let review = ReviewState::from_loaded_plan(
+                    plan,
+                    path,
+                    &UserConfigSource::SystemDefault,
+                    self.settings.overwrite,
+                );
+                self.last_exported_path = None;
+                self.last_error = None;
+                self.review_state = Some(review);
+                self.view_stack.set_visible_child_name("review");
+                self.show_toast(&format!("MergePlan geladen: {}", path.display()));
+            }
+            Err(err) => {
+                self.last_error = Some((
+                    "MergePlan konnte nicht geladen werden".to_owned(),
                     err.to_string(),
                 ));
             }
@@ -695,20 +1097,40 @@ impl App {
 
     fn finish_analysis(&mut self, outcome: AnalysisOutcome) {
         self.active_job_id = None;
+        self.stop_preview();
         let summary = build_plan_summary(&outcome);
+        let fallback_dir = self
+            .settings
+            .audio_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
+        let review = ReviewState::from_analysis(outcome, fallback_dir, self.settings.overwrite);
         self.progress
             .mark_completed("Analyse abgeschlossen", summary.headline.clone());
         self.last_summary = Some(summary);
-        self.last_outcome = Some(outcome);
-        self.show_toast("MergePlan erstellt – bereit zur Prüfung & zum Export.");
+        self.last_exported_path = None;
+        self.review_state = Some(review);
+        self.view_stack.set_visible_child_name("review");
+        self.show_toast("MergePlan erstellt – im Review-Editor prüfen & exportieren.");
     }
 
-    fn finish_export(&mut self, result: merge_tracks_core::ExportResult) {
+    fn finish_export(
+        &mut self,
+        result: merge_tracks_core::ExportResult,
+        sender: &ComponentSender<App>,
+    ) {
         self.active_job_id = None;
         let target = result.output_path.display().to_string();
         self.progress
             .mark_completed("Export abgeschlossen", target.clone());
+        self.last_exported_path = Some(result.output_path.clone());
         self.show_toast(&format!("Audio exportiert: {target}"));
+        dialogs::show_export_completed_dialog(
+            &self.window,
+            &result.output_path,
+            result.expected_duration_sec,
+            sender.clone(),
+        );
     }
 
     fn finish_cancelled(&mut self) {
@@ -724,15 +1146,16 @@ impl App {
     }
 
     fn suggested_output_filename(&self) -> String {
-        self.last_outcome
+        self.review_state
             .as_ref()
-            .and_then(|outcome| outcome.output_path.file_name())
+            .and_then(|review| review.resolved_output_path.as_deref())
+            .and_then(|path| path.file_name())
             .and_then(|name| name.to_str())
             .unwrap_or("kapitel.mp3")
             .to_owned()
     }
 
-    fn sync_all_sections(&self) {
+    fn sync_all_sections(&self, sender: &ComponentSender<App>) {
         let busy = self.is_busy();
         self.sections.inputs.sync(
             &self.settings,
@@ -762,6 +1185,42 @@ impl App {
             self.last_error.as_ref(),
             self.last_summary.as_ref(),
         );
+        self.review_widgets.sync(
+            &ReviewViewContext {
+                state: self.review_state.as_ref(),
+                preview_ui: &self.preview_ui,
+                last_exported_path: self.last_exported_path.as_deref(),
+                busy,
+            },
+            &self.syncing,
+            sender,
+        );
+        self.sync_banner_and_badge();
+    }
+
+    fn sync_banner_and_badge(&self) {
+        let show_banner = self.progress.active.is_some();
+        self.banner_bar.set_visible(show_banner);
+        if show_banner {
+            self.banner_label.set_label(&format!(
+                "{} – {}",
+                self.progress.phase_label, self.progress.detail
+            ));
+            if let Some(fraction) = self.progress.fraction {
+                let clamped = fraction.clamp(0.0, 1.0);
+                self.banner_progress.set_fraction(clamped);
+                self.banner_progress
+                    .set_text(Some(&format!("{:.0} %", clamped * 100.0)));
+            } else {
+                self.banner_progress.set_text(Some("Arbeite…"));
+            }
+        }
+        let attention = self
+            .review_state
+            .as_ref()
+            .map_or(0, ReviewState::attention_count);
+        self.review_page.set_badge_number(attention as u32);
+        self.review_page.set_needs_attention(attention > 0);
     }
 
     fn ensure_pulse_timer(&self) {
@@ -774,12 +1233,14 @@ impl App {
         let pulsing = Rc::clone(&self.pulsing);
         let timer_active = Rc::clone(&self.pulse_timer_active);
         let bar = self.sections.execution.progress_bar.clone();
+        let banner_bar = self.banner_progress.clone();
         glib::timeout_add_local(Duration::from_millis(120), move || {
             if !pulsing.get() {
                 timer_active.set(false);
                 return glib::ControlFlow::Break;
             }
             bar.pulse();
+            banner_bar.pulse();
             glib::ControlFlow::Continue
         });
     }
@@ -823,6 +1284,154 @@ fn build_toast(text: &str) -> adw::Toast {
     adw::Toast::builder().title(text).use_markup(false).build()
 }
 
+#[derive(Default)]
+struct ReviewEditOutcome {
+    stop_key: Option<PreviewKey>,
+    toast: Option<String>,
+    error: Option<(String, String)>,
+}
+
+fn apply_split_or_meta_edit(
+    review: &mut ReviewState,
+    msg: ReviewMsg,
+    out: &mut ReviewEditOutcome,
+    settings: &mut GuiSettings,
+) {
+    match msg {
+        ReviewMsg::ToggleSplit(id, enabled) => {
+            review.set_split_enabled(id, enabled);
+            out.stop_key = Some(PreviewKey::InternalSplit(id));
+        }
+        ReviewMsg::SetSplitPauseDuration(id, dur) => {
+            review.set_split_pause_duration(id, dur);
+            out.stop_key = Some(PreviewKey::InternalSplit(id));
+        }
+        ReviewMsg::SetSplitTimestamp(id, ts) => {
+            review.set_split_timestamp(id, ts);
+            out.stop_key = Some(PreviewKey::InternalSplit(id));
+        }
+        ReviewMsg::NudgeSplitTimestamp(id, delta) => {
+            review.nudge_split_timestamp(id, delta);
+            out.stop_key = Some(PreviewKey::InternalSplit(id));
+        }
+        ReviewMsg::SnapSplitToSilence(id) => apply_snap_split(review, id, out),
+        other => apply_misc_review_edit(review, other, out, settings),
+    }
+}
+
+fn apply_snap_split(review: &mut ReviewState, id: u64, out: &mut ReviewEditOutcome) {
+    match review.snap_split_to_silence(id) {
+        Ok(ts) => {
+            out.toast = Some(format!("Auf Stille-Tal bei {ts:.2} s eingerastet."));
+            out.stop_key = Some(PreviewKey::InternalSplit(id));
+        }
+        Err(msg) => out.toast = Some(msg),
+    }
+}
+
+fn apply_misc_review_edit(
+    review: &mut ReviewState,
+    msg: ReviewMsg,
+    out: &mut ReviewEditOutcome,
+    settings: &mut GuiSettings,
+) {
+    match msg {
+        ReviewMsg::SetSplitReason(id, reason) => review.set_split_reason(id, reason),
+        ReviewMsg::AddSplit(draft) => apply_add_split(review, &draft, out),
+        ReviewMsg::DeleteSplit(id) => {
+            review.delete_internal_split(id);
+            out.stop_key = Some(PreviewKey::InternalSplit(id));
+        }
+        other => apply_metadata_or_cover_edit(review, other, settings),
+    }
+}
+
+fn apply_metadata_or_cover_edit(
+    review: &mut ReviewState,
+    msg: ReviewMsg,
+    settings: &mut GuiSettings,
+) {
+    match msg {
+        ReviewMsg::SetMetadata(field, value) => review.set_metadata_field(field, value),
+        ReviewMsg::SetOutputFilename(name) => review.set_output_filename(name),
+        ReviewMsg::CoverSelected(path) => review.set_cover_path(Some(path)),
+        ReviewMsg::ClearCover => review.set_cover_path(None),
+        ReviewMsg::SetOverwrite(flag) => {
+            review.set_overwrite(flag);
+            settings.overwrite = flag;
+        }
+        _ => {}
+    }
+}
+
+fn apply_add_split(review: &mut ReviewState, draft: &NewSplitDraft, out: &mut ReviewEditOutcome) {
+    match review.add_internal_split(draft) {
+        Ok(_) => out.toast = Some("Neuer interner Schnittpunkt hinzugefügt.".to_owned()),
+        Err(detail) => out.error = Some(("Schnittpunkt ungültig".to_owned(), detail)),
+    }
+}
+
+fn configure_view_stack(
+    widgets: &AppWidgets,
+    sections: &GuiSections,
+    review_widgets: &ReviewSectionWidgets,
+) -> adw::ViewStackPage {
+    let content_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(20)
+        .margin_top(20)
+        .margin_bottom(20)
+        .margin_start(20)
+        .margin_end(20)
+        .build();
+    sections.append_to(&content_box);
+    let setup_scroll = build_clamped_scroll(&content_box, 860, 640);
+    let setup_page = widgets.view_stack.add_titled_with_icon(
+        &setup_scroll,
+        Some("setup"),
+        "Vorbereitung",
+        "document-properties-symbolic",
+    );
+    setup_page.set_use_underline(false);
+
+    let review_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(16)
+        .margin_top(20)
+        .margin_bottom(20)
+        .margin_start(20)
+        .margin_end(20)
+        .build();
+    review_box.append(&review_widgets.root);
+    let review_scroll = build_clamped_scroll(&review_box, 960, 680);
+    let review_page = widgets.view_stack.add_titled_with_icon(
+        &review_scroll,
+        Some("review"),
+        "Review & Export",
+        "document-edit-symbolic",
+    );
+    review_page.set_use_underline(false);
+    widgets.view_switcher.set_stack(Some(&widgets.view_stack));
+    widgets.view_stack.set_visible_child_name("setup");
+    review_page
+}
+
+fn build_clamped_scroll(
+    content: &gtk::Box,
+    maximum_size: i32,
+    tightening_threshold: i32,
+) -> gtk::ScrolledWindow {
+    let clamp = adw::Clamp::builder()
+        .maximum_size(maximum_size)
+        .tightening_threshold(tightening_threshold)
+        .child(content)
+        .build();
+    gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&clamp)
+        .build()
+}
+
 fn worker_output_job_id(output: &WorkerOutput) -> Option<u64> {
     match output {
         WorkerOutput::PipelineEvent { job_id, .. }
@@ -833,6 +1442,8 @@ fn worker_output_job_id(output: &WorkerOutput) -> Option<u64> {
         WorkerOutput::KeyringChecked(_)
         | WorkerOutput::KeyringSaved
         | WorkerOutput::KeyringDeleted { .. }
-        | WorkerOutput::KeyringFailed { .. } => None,
+        | WorkerOutput::KeyringFailed { .. }
+        | WorkerOutput::PreviewReady { .. }
+        | WorkerOutput::PreviewFailed { .. } => None,
     }
 }

@@ -7,7 +7,11 @@ use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk::{self, gio};
 
-use crate::app::{ActionMsg, App, AppMsg, ConfigMsg, InputMsg, JobAction, NoticeMsg, SourceMsg};
+use crate::app::{
+    ActionMsg, App, AppMsg, ConfigMsg, DialogMsg, InputMsg, JobAction, NoticeMsg, ReviewMsg,
+    SourceMsg,
+};
+use crate::review_state::ExportDialogInfo;
 
 /// Öffnet den nativen Ordnerauswahl-Dialog für das Audio-Verzeichnis.
 pub fn choose_audio_folder(
@@ -87,35 +91,154 @@ pub fn choose_save_plan_file(
     });
 }
 
-/// Fragt bei unsicheren (`Confidence::Low`) Schnittpunkten vor dem Export ausdrücklich nach.
-pub fn confirm_low_confidence_export(
+/// Öffnet den nativen Öffnen-Dialog für einen gespeicherten `MergePlan` (JSON/TOML).
+pub fn choose_load_plan_file(
     parent: &adw::ApplicationWindow,
-    count: usize,
-    details: &[String],
+    initial_dir: Option<&Path>,
     sender: ComponentSender<App>,
 ) {
-    let list = details
-        .iter()
-        .map(|line| format!("• {line}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let body = format!(
-        "Es wurden {count} unsichere Schnittpunkt(e) ohne klares Stille-Tal gefunden:\n\n{list}\n\n\
-        Der interaktive Review-Editor folgt in Issue #14. Möchtest du den Export trotzdem starten?"
-    );
-    let dialog = adw::AlertDialog::new(Some("Unsichere Schnittpunkte prüfen"), Some(&body));
+    let dialog = build_dialog("MergePlan laden", initial_dir);
+    apply_suffix_filters(&dialog, "MergePlan (JSON/TOML)", &["json", "toml"]);
+    dialog.open(Some(parent), gio::Cancellable::NONE, move |result| {
+        handle_file_result(result, &sender, |path| {
+            AppMsg::Action(ActionMsg::Job(JobAction::LoadPlanPathSelected(path)))
+        });
+    });
+}
+
+/// Öffnet den nativen Dateidialog zum Ändern des Cover-Bilds im Review-Editor.
+pub fn choose_review_cover_file(
+    parent: &adw::ApplicationWindow,
+    initial_dir: Option<&Path>,
+    sender: ComponentSender<App>,
+) {
+    let dialog = build_dialog("Cover-Bild für Export wählen", initial_dir);
+    apply_suffix_filters(&dialog, "Cover-Bilder", &["png", "jpg", "jpeg"]);
+    dialog.open(Some(parent), gio::Cancellable::NONE, move |result| {
+        handle_file_result(result, &sender, |path| {
+            AppMsg::Review(ReviewMsg::CoverSelected(path))
+        });
+    });
+}
+
+/// Zeigt den optionalen Export-Bestätigungsdialog (inkl. Warnung bei `Confidence::Low`).
+pub fn confirm_export_dialog(
+    parent: &adw::ApplicationWindow,
+    info: &ExportDialogInfo,
+    sender: ComponentSender<App>,
+) {
+    let body = format_export_dialog_body(info);
+    let has_low = !info.low_confidence_details.is_empty();
+    let heading = if has_low {
+        "Unsichere Schnittpunkte & Export bestätigen"
+    } else {
+        "Audio-Export starten?"
+    };
+    let export_label = if has_low {
+        "Trotzdem exportieren"
+    } else {
+        "Export starten"
+    };
+    let dialog = adw::AlertDialog::new(Some(heading), Some(&body));
     dialog.add_response("cancel", "Abbrechen");
-    dialog.add_response("export", "Trotzdem exportieren");
-    dialog.set_response_appearance("export", adw::ResponseAppearance::Destructive);
-    dialog.set_default_response(Some("cancel"));
+    dialog.add_response("change_output", "Ziel ändern…");
+    dialog.add_response("export", export_label);
+    let appearance = if has_low {
+        adw::ResponseAppearance::Destructive
+    } else {
+        adw::ResponseAppearance::Suggested
+    };
+    dialog.set_response_appearance("export", appearance);
+    dialog.set_default_response(Some(if has_low { "cancel" } else { "export" }));
     dialog.set_close_response("cancel");
+    dialog.choose(
+        Some(parent),
+        gio::Cancellable::NONE,
+        move |response| match response.as_str() {
+            "export" => sender.input(AppMsg::Action(ActionMsg::Job(JobAction::ConfirmExport))),
+            "change_output" => sender.input(AppMsg::Dialog(DialogMsg::Output)),
+            _ => {}
+        },
+    );
+}
+
+/// Zeigt nach abgeschlossenem Export einen Dialog mit Direktlink zum Zielordner.
+pub fn show_export_completed_dialog(
+    parent: &adw::ApplicationWindow,
+    output_path: &Path,
+    expected_duration_sec: f64,
+    sender: ComponentSender<App>,
+) {
+    let filename = output_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ausgabe.mp3");
+    let folder = output_path
+        .parent()
+        .map_or_else(|| ".".to_owned(), |dir| dir.display().to_string());
+    let body = format!(
+        "Datei: {filename}\nOrdner: {folder}\nErwartete Gesamtdauer: {expected_duration_sec:.2} s"
+    );
+    let dialog = adw::AlertDialog::new(Some("Export abgeschlossen"), Some(&body));
+    dialog.add_response("close", "Schließen");
+    dialog.add_response("open_folder", "Zielordner öffnen");
+    dialog.set_response_appearance("open_folder", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("open_folder"));
+    dialog.set_close_response("close");
+    let target = output_path.to_path_buf();
     dialog.choose(Some(parent), gio::Cancellable::NONE, move |response| {
-        if response == "export" {
-            sender.input(AppMsg::Action(ActionMsg::Job(
-                JobAction::ConfirmLowConfidenceExport,
-            )));
+        if response == "open_folder" {
+            sender.input(AppMsg::Action(ActionMsg::Job(JobAction::OpenOutputFolder(
+                target.clone(),
+            ))));
         }
     });
+}
+
+/// Öffnet den Zielordner (mit Vorauswahl der Datei) über das native Desktop-Portal.
+pub fn open_containing_folder(
+    parent: &adw::ApplicationWindow,
+    file_path: &Path,
+    sender: ComponentSender<App>,
+) {
+    let file = gio::File::for_path(file_path);
+    let launcher = gtk::FileLauncher::new(Some(&file));
+    launcher.open_containing_folder(Some(parent), gio::Cancellable::NONE, move |result| {
+        if let Err(err) = result {
+            sender.input(AppMsg::Action(ActionMsg::Notice(NoticeMsg::Error {
+                title: "Zielordner konnte nicht geöffnet werden".to_owned(),
+                detail: err.to_string(),
+            })));
+        }
+    });
+}
+
+fn format_export_dialog_body(info: &ExportDialogInfo) -> String {
+    let mut lines = vec![
+        format!("Ziel: {}", info.output_path.display()),
+        format!(
+            "Umfang: {} Track(s) • {} aktive interne Split(s) • {:.2} s erwartet",
+            info.track_count, info.active_split_count, info.expected_duration_sec
+        ),
+    ];
+    if info.target_exists && !info.overwrite {
+        lines.push(
+            "\nHinweis: Die Zieldatei existiert bereits und „Überschreiben“ ist deaktiviert."
+                .to_owned(),
+        );
+    } else if info.target_exists {
+        lines.push("\nHinweis: Die bestehende Zieldatei wird überschrieben.".to_owned());
+    }
+    if !info.low_confidence_details.is_empty() {
+        lines.push(format!(
+            "\nAchtung: {} unsichere(r) Schnittpunkt(e) (Confidence::Low):",
+            info.low_confidence_details.len()
+        ));
+        for item in &info.low_confidence_details {
+            lines.push(format!("• {item}"));
+        }
+    }
+    lines.join("\n")
 }
 
 fn build_dialog(title: &str, initial_dir: Option<&Path>) -> gtk::FileDialog {

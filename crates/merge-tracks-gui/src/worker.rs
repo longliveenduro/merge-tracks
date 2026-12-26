@@ -11,14 +11,16 @@ use std::sync::Arc;
 
 use merge_tracks_core::{
     AnalysisOutcome, AnalyzeRequest, ApiKey, ApiKeyStore, Config, ExportResult, GeminiAnalyzer,
-    GeminiConfig, KeyringAvailability, KeyringError, LlmAnalyzer, PipelineEvent, RunExportRequest,
-    SystemKeyring, analyze_with_config, export_validated_plan, probe_keyring_availability,
+    GeminiConfig, KeyringAvailability, KeyringError, LlmAnalyzer, MergePlan, PipelineEvent,
+    PreviewClip, PreviewOptions, PreviewTarget, RunExportRequest, SystemKeyring,
+    analyze_with_config, export_validated_plan, probe_keyring_availability, render_preview_clip,
 };
 use relm4::{ComponentSender, Worker};
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
+use crate::review_state::PreviewKey;
 use crate::state::{AnalysisApiKeyInput, format_pipeline_error};
 
 /// Vollständig parametrisierter Analyse-Auftrag für den Hintergrund-Worker.
@@ -53,6 +55,21 @@ pub struct ExportJob {
     pub request: RunExportRequest,
 }
 
+/// Auftrag zum Rendern einer temporären `±3 s`-Audio-Vorschau.
+#[derive(Debug)]
+pub struct PreviewJob {
+    /// Eindeutige Anfrage-ID zum Verwerfen veralteter Ergebnisse.
+    pub request_id: u64,
+    /// Zugehöriger Schlüssel im Review-Editor.
+    pub key: PreviewKey,
+    /// Schnappschuss des aktuellen `MergePlan`.
+    pub plan: MergePlan,
+    /// Gewähltes Vorschau-Ziel (interner Split oder Track-Grenze).
+    pub target: PreviewTarget,
+    /// Laufzeitoptionen für die Vorschau.
+    pub options: PreviewOptions,
+}
+
 /// Eingaben an den asynchronen Hintergrund-Worker.
 #[derive(Debug)]
 pub enum WorkerInput {
@@ -62,6 +79,10 @@ pub enum WorkerInput {
     StartExport(Box<ExportJob>),
     /// Bricht den aktuell laufenden Task sofort ab.
     Cancel,
+    /// Rendert eine temporäre Audio-Vorschau (bricht eine vorherige Vorschau ab).
+    RenderPreview(Box<PreviewJob>),
+    /// Bricht das laufende Vorschau-Rendering ab.
+    CancelPreview,
     /// Prüft passiv den Status des System-Keyrings (ohne Entsperr-Dialog).
     CheckKeyring,
     /// Speichert den übergebenen API-Key im System-Keyring.
@@ -126,6 +147,22 @@ pub enum WorkerOutput {
         /// Optional aktualisierter Keyring-Verfügbarkeitsstatus.
         availability: Option<KeyringAvailability>,
     },
+    /// Eine temporäre Audio-Vorschau wurde fertig gerendert.
+    PreviewReady {
+        /// Zugehörige Anfrage-ID.
+        request_id: u64,
+        /// Zugehöriger Schlüssel im Review-Editor.
+        key: PreviewKey,
+        /// Temporärer Vorschau-Clip (WAV).
+        clip: Box<PreviewClip>,
+    },
+    /// Das Rendern der Audio-Vorschau schlug fehl.
+    PreviewFailed {
+        /// Zugehörige Anfrage-ID.
+        request_id: u64,
+        /// Verständliche Fehlerbeschreibung.
+        detail: String,
+    },
 }
 
 struct ActiveTask {
@@ -137,6 +174,7 @@ struct ActiveTask {
 pub struct WorkerEngine {
     runtime: Runtime,
     active_task: Option<ActiveTask>,
+    active_preview_task: Option<ActiveTask>,
     analyzer_override: Option<Arc<dyn LlmAnalyzer>>,
     api_key_store: Arc<dyn ApiKeyStore>,
 }
@@ -145,6 +183,7 @@ impl fmt::Debug for WorkerEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkerEngine")
             .field("has_active_task", &self.active_task.is_some())
+            .field("has_active_preview", &self.active_preview_task.is_some())
             .field("has_analyzer_override", &self.analyzer_override.is_some())
             .field("api_key_store", &self.api_key_store)
             .finish()
@@ -166,6 +205,7 @@ impl WorkerEngine {
         Self {
             runtime,
             active_task: None,
+            active_preview_task: None,
             analyzer_override,
             api_key_store,
         }
@@ -181,9 +221,21 @@ impl WorkerEngine {
             WorkerInput::StartAnalysis(job) => self.start_analysis(*job, emit),
             WorkerInput::StartExport(job) => self.start_export(*job, emit),
             WorkerInput::Cancel => self.cancel_active(emit),
+            WorkerInput::RenderPreview(job) => self.start_preview(*job, emit),
+            WorkerInput::CancelPreview => self.cancel_preview(),
+            other => self.handle_keyring_input(other, emit),
+        }
+    }
+
+    fn handle_keyring_input<F>(&self, input: WorkerInput, emit: Arc<F>)
+    where
+        F: Fn(WorkerOutput) + Send + Sync + 'static,
+    {
+        match input {
             WorkerInput::CheckKeyring => self.spawn_check_keyring(emit),
             WorkerInput::SaveApiKeyToKeyring(key) => self.spawn_save_keyring(key, emit),
             WorkerInput::DeleteApiKeyFromKeyring => self.spawn_delete_keyring(emit),
+            _ => {}
         }
     }
 
@@ -280,11 +332,34 @@ impl WorkerEngine {
             previous.handle.abort();
         }
     }
+
+    fn start_preview<F>(&mut self, job: PreviewJob, emit: Arc<F>)
+    where
+        F: Fn(WorkerOutput) + Send + Sync + 'static,
+    {
+        self.cancel_preview();
+        let request_id = job.request_id;
+        let handle = self.runtime.spawn(async move {
+            run_preview_task(job, emit).await;
+        });
+        self.active_preview_task = Some(ActiveTask {
+            job_id: request_id,
+            handle,
+        });
+    }
+
+    fn cancel_preview(&mut self) {
+        if let Some(previous) = self.active_preview_task.take() {
+            debug!(request_id = previous.job_id, "Breche Vorschau-Task ab");
+            previous.handle.abort();
+        }
+    }
 }
 
 impl Drop for WorkerEngine {
     fn drop(&mut self) {
         self.abort_existing_silently();
+        self.cancel_preview();
     }
 }
 
@@ -430,6 +505,23 @@ where
                 detail,
             });
         }
+    }
+}
+
+async fn run_preview_task<F>(job: PreviewJob, emit: Arc<F>)
+where
+    F: Fn(WorkerOutput) + Send + Sync + 'static,
+{
+    match render_preview_clip(&job.plan, &job.target, &job.options).await {
+        Ok(clip) => emit(WorkerOutput::PreviewReady {
+            request_id: job.request_id,
+            key: job.key,
+            clip: Box::new(clip),
+        }),
+        Err(err) => emit(WorkerOutput::PreviewFailed {
+            request_id: job.request_id,
+            detail: err.to_string(),
+        }),
     }
 }
 
@@ -730,5 +822,48 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn worker_renders_audio_preview_clip_for_split_and_between_tracks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        create_synthetic_track(dir.path());
+        let mock = Arc::new(MockLlmAnalyzer::deterministic());
+        let mut engine = WorkerEngine::new(Some(mock));
+        let (emit, rx) = channel_emitter();
+        engine.handle_input(
+            WorkerInput::StartAnalysis(Box::new(test_analysis_job(21, dir.path(), None))),
+            emit,
+        );
+        let (_, terminal) = wait_for_terminal(&rx);
+        let WorkerOutput::AnalysisCompleted { outcome, .. } = terminal else {
+            panic!("AnalysisCompleted erwartet, erhalten: {terminal:?}");
+        };
+
+        let (p_emit, p_rx) = channel_emitter();
+        let preview_job = PreviewJob {
+            request_id: 99,
+            key: PreviewKey::InternalSplit(1),
+            plan: outcome.plan,
+            target: PreviewTarget::InternalSplit {
+                track_index: 1,
+                timestamp_sec: 1.0,
+                pause_duration_sec: 0.5,
+            },
+            options: PreviewOptions::default().with_window_sec(0.8),
+        };
+        engine.handle_input(WorkerInput::RenderPreview(Box::new(preview_job)), p_emit);
+        let msg = p_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("preview result");
+        let WorkerOutput::PreviewReady {
+            request_id: 99,
+            key: PreviewKey::InternalSplit(1),
+            clip,
+        } = msg
+        else {
+            panic!("PreviewReady erwartet, erhalten: {msg:?}");
+        };
+        assert!(clip.path().is_file());
     }
 }
