@@ -67,6 +67,10 @@ Du analysierst alle Audio-Tracks eines Hörbuch-Kapitels zusammen mit dem Transc
 den Pausen-Richtlinien. Bestimme die korrekte Track-Reihenfolge (`track_order`), sinnvolle \
 Pausen zwischen Tracks (`between_track_pauses`), natürliche interne Schnitt- und Pausenpunkte \
 (`internal_splits`) mit Zeitstempel in Sekunden sowie ID3-Metadaten (`metadata`). \
+Pausenwerte (`pause_duration_sec`, `duration_sec`) sind die gesamte hörbare Pause an dieser Stelle \
+inklusive der bereits vorhandenen Stille; ergänzt wird nur der fehlende Rest. Verwende die Werte \
+der Pausen-Richtlinien. Nur wo eine Stelle deutlich nachklingen soll (z. B. nach einer Folge \
+rhetorischer Fragen), wähle den Wert „Vor Bonus-Abschnitt“. \
 Übernimm bei Buchtitel und Kapiteltitel die exakte Schreibweise aus dem Transcript, sofern vorhanden. \
 Formatiere `metadata.output_filename` im Format '<Buchtitel> - <Kapiteltitel>.mp3' mit normalem \
 ASCII-Bindestrich '-', Leerzeichen und Original-Groß-/Kleinschreibung (kein snake_case). \
@@ -1210,6 +1214,13 @@ pub fn merge_suggestion_response_schema() -> Value {
     })
 }
 
+fn total_pause_schema() -> Value {
+    json!({
+        "type": "NUMBER",
+        "description": "Gesamte hörbare Pause in Sekunden inklusive vorhandener Stille."
+    })
+}
+
 fn between_track_pauses_schema() -> Value {
     json!({
         "type": "ARRAY",
@@ -1217,7 +1228,7 @@ fn between_track_pauses_schema() -> Value {
             "type": "OBJECT",
             "properties": {
                 "after_track_index": { "type": "INTEGER" },
-                "duration_sec": { "type": "NUMBER" },
+                "duration_sec": total_pause_schema(),
                 "reason": { "type": "STRING" }
             },
             "required": ["after_track_index", "duration_sec", "reason"]
@@ -1233,7 +1244,7 @@ fn internal_splits_schema() -> Value {
             "properties": {
                 "track_index": { "type": "INTEGER" },
                 "llm_timestamp_sec": { "type": "NUMBER" },
-                "pause_duration_sec": { "type": "NUMBER" },
+                "pause_duration_sec": total_pause_schema(),
                 "anchor_before": { "type": "STRING" },
                 "anchor_after": { "type": "STRING" },
                 "reason": { "type": "STRING" }

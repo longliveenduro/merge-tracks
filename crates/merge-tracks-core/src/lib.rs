@@ -53,6 +53,7 @@ pub use llm::{
 pub use model::{
     AudioMetadata, BetweenTrackPause, Confidence, EncodingProfile, InternalSplit,
     MERGE_PLAN_SCHEMA_VERSION, MergePlan, ModelError, SilenceInterval, TrackInfo,
+    format_pause_with_original,
 };
 pub use pipeline::{
     AnalysisOutcome, AnalyzeRequest, PipelineError, PipelineEvent, PipelineStage, PipelineWarning,

@@ -14,10 +14,10 @@ use merge_tracks_core::config::{
     validate_prompt_template,
 };
 use merge_tracks_core::{
-    AnalysisOutcome, AnalyzeRequest, ApiKey, AudioMetadata, BetweenTrackPause, Confidence, Config,
-    ConfigOverrides, DiscoveryWarning, ExportProgress, GEMINI_API_KEY_ENV, InternalSplit,
-    KeyringAvailability, LlmOverrides, PipelineError, PipelineEvent, PipelineStage,
-    PipelineWarning, TrackInfo, TranscriptInput, UserConfigSource, discover_directory,
+    AnalysisOutcome, AnalyzeRequest, ApiKey, AudioMetadata, Confidence, Config, ConfigOverrides,
+    DiscoveryWarning, ExportProgress, GEMINI_API_KEY_ENV, InternalSplit, KeyringAvailability,
+    LlmOverrides, MergePlan, PipelineError, PipelineEvent, PipelineStage, PipelineWarning,
+    TrackInfo, TranscriptInput, UserConfigSource, discover_directory, format_pause_with_original,
     is_google_doc_url, load_pipeline_config, parse_track_filename,
 };
 
@@ -754,8 +754,8 @@ fn format_plan_details(outcome: &AnalysisOutcome) -> String {
     }
     let _ = writeln!(out, "Zieldatei: {}", outcome.output_path.display());
     write_tracks_block(&mut out, &outcome.plan.tracks);
-    write_between_pauses_block(&mut out, &outcome.plan.between_track_pauses);
-    write_splits_block(&mut out, &outcome.plan.internal_splits);
+    write_between_pauses_block(&mut out, &outcome.plan);
+    write_splits_block(&mut out, &outcome.plan);
     write_metadata_block(&mut out, &outcome.plan.metadata);
     write_warnings_block(&mut out, &outcome.warnings);
     let _ = writeln!(out, "\nFFmpeg-Befehl:");
@@ -779,24 +779,27 @@ fn write_tracks_block(out: &mut String, tracks: &[TrackInfo]) {
     }
 }
 
-fn write_between_pauses_block(out: &mut String, pauses: &[BetweenTrackPause]) {
+fn write_between_pauses_block(out: &mut String, plan: &MergePlan) {
+    let pauses = &plan.between_track_pauses;
     let _ = writeln!(out, "\nPausen zwischen Tracks ({}):", pauses.len());
     if pauses.is_empty() {
         let _ = writeln!(out, "  (keine)");
         return;
     }
     for pause in pauses {
+        let original = plan.existing_silence_after_track(pause.after_track_index);
         let _ = writeln!(
             out,
-            "  - Nach Track {}: {:.2} s – {}",
+            "  - Nach Track {}: {} – {}",
             pause.after_track_index,
-            pause.duration_sec,
+            format_pause_with_original(pause.duration_sec, original),
             optional_dash(&pause.reason)
         );
     }
 }
 
-fn write_splits_block(out: &mut String, splits: &[InternalSplit]) {
+fn write_splits_block(out: &mut String, plan: &MergePlan) {
+    let splits = &plan.internal_splits;
     let _ = writeln!(out, "\nInterne Schnitt-/Pausenpunkte ({}):", splits.len());
     if splits.is_empty() {
         let _ = writeln!(out, "  (keine)");
@@ -805,11 +808,14 @@ fn write_splits_block(out: &mut String, splits: &[InternalSplit]) {
     for split in splits {
         let _ = writeln!(
             out,
-            "  - Track {} @ {:.2} s (LLM {:.2} s): +{:.2} s [{}] – {}",
+            "  - Track {} @ {:.2} s (LLM {:.2} s): {} [{}] – {}",
             split.track_index,
             split.snapped_timestamp_sec,
             split.llm_timestamp_sec,
-            split.pause_duration_sec,
+            format_pause_with_original(
+                split.pause_duration_sec,
+                plan.existing_silence_at_split(split)
+            ),
             confidence_label(split.confidence),
             optional_dash(&split.reason)
         );

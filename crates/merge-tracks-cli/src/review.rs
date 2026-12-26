@@ -12,8 +12,8 @@ use anyhow::{Context, Result, bail};
 use merge_tracks_core::{
     AudioMetadata, BetweenTrackPause, Confidence, Config, ExportOptions, FfmpegCommandSpec,
     InternalSplit, MergePlan, PipelineWarning, PlanFormat, SnapperConfig, SplitValidationMode,
-    TrackInfo, prepare_plan_export, sanitize_mp3_filename, save_merge_plan,
-    validate_merge_plan_splits,
+    TrackInfo, format_pause_with_original, prepare_plan_export, sanitize_mp3_filename,
+    save_merge_plan, validate_merge_plan_splits,
 };
 use tempfile::Builder as TempFileBuilder;
 
@@ -147,8 +147,8 @@ pub fn format_review_summary(ctx: &SummaryContext<'_>, use_color: bool) -> Strin
     );
     write_cover_line(&mut out, ctx.plan);
     write_tracks_table(&mut out, &ctx.plan.tracks);
-    write_between_pauses_table(&mut out, &ctx.plan.between_track_pauses);
-    write_internal_splits_table(&mut out, &ctx.plan.internal_splits, use_color);
+    write_between_pauses_table(&mut out, ctx.plan);
+    write_internal_splits_table(&mut out, ctx.plan, use_color);
     write_metadata_section(&mut out, &ctx.plan.metadata);
     write_review_notes_and_warnings(&mut out, ctx.llm_notes, ctx.warnings, use_color);
     let _ = writeln!(out, "\nFFmpeg-Befehl:");
@@ -402,44 +402,56 @@ fn write_tracks_table(out: &mut String, tracks: &[TrackInfo]) {
     }
 }
 
-fn write_between_pauses_table(out: &mut String, pauses: &[BetweenTrackPause]) {
+fn write_between_pauses_table(out: &mut String, plan: &MergePlan) {
+    let pauses = &plan.between_track_pauses;
     let _ = writeln!(out, "\nExterne Pausen zwischen Tracks ({}):", pauses.len());
     if pauses.is_empty() {
         let _ = writeln!(out, "  (keine)");
         return;
     }
     for (idx, pause) in pauses.iter().enumerate() {
+        let original = plan.existing_silence_after_track(pause.after_track_index);
         let _ = writeln!(
             out,
-            "  [#{:>2}] Nach Track {}: {:>5.2} s – {}",
+            "  [#{:>2}] Nach Track {}: {} – {}",
             idx + 1,
             pause.after_track_index,
-            pause.duration_sec,
+            format_pause_with_original(pause.duration_sec, original),
             optional_dash(&pause.reason)
         );
     }
 }
 
-fn write_internal_splits_table(out: &mut String, splits: &[InternalSplit], use_color: bool) {
+fn write_internal_splits_table(out: &mut String, plan: &MergePlan, use_color: bool) {
+    let splits = &plan.internal_splits;
     let _ = writeln!(out, "\nInterne Schnitt-/Pausenpunkte ({}):", splits.len());
     if splits.is_empty() {
         let _ = writeln!(out, "  (keine)");
         return;
     }
     for (idx, split) in splits.iter().enumerate() {
-        write_split_row(out, idx + 1, split, use_color);
+        let pause = format_pause_with_original(
+            split.pause_duration_sec,
+            plan.existing_silence_at_split(split),
+        );
+        write_split_row(out, idx + 1, split, &pause, use_color);
     }
 }
 
-fn write_split_row(out: &mut String, number: usize, split: &InternalSplit, use_color: bool) {
+fn write_split_row(
+    out: &mut String,
+    number: usize,
+    split: &InternalSplit,
+    pause: &str,
+    use_color: bool,
+) {
     let conf_badge = style_confidence(split.confidence, use_color);
     let _ = writeln!(
         out,
-        "  [#{number:>2}] Track {} @ {:>6.2} s (LLM {:>6.2} s) | +{:.2} s | {conf_badge} | {}",
+        "  [#{number:>2}] Track {} @ {:>6.2} s (LLM {:>6.2} s) | {pause} | {conf_badge} | {}",
         split.track_index,
         split.snapped_timestamp_sec,
         split.llm_timestamp_sec,
-        split.pause_duration_sec,
         optional_dash(&split.reason)
     );
     if !split.anchor_before.is_empty() || !split.anchor_after.is_empty() {
@@ -796,7 +808,7 @@ fn edit_between_pauses_menu<R: BufRead, W: Write>(
 
 fn print_between_pauses_help<W: Write>(writer: &mut W, plan: &MergePlan) -> Result<()> {
     let mut table = String::new();
-    write_between_pauses_table(&mut table, &plan.between_track_pauses);
+    write_between_pauses_table(&mut table, plan);
     write!(writer, "{table}")?;
     writeln!(
         writer,
@@ -872,8 +884,8 @@ fn prompt_between_pause_action<R: BufRead, W: Write>(
     writer: &mut W,
 ) -> Result<PauseAction> {
     let prompt = format!(
-        "Neue Dauer in s ({:.2}–{:.2}, 0/'l' = entfernen): ",
-        policy.min_pause_sec, policy.max_pause_sec
+        "Neue zusätzliche Pause in s (max. {:.2}, 0/'l' = entfernen): ",
+        policy.max_pause_sec
     );
     let Some(dur_raw) = prompt_line(reader, writer, &prompt)? else {
         return Ok(PauseAction::Cancel);
@@ -993,7 +1005,7 @@ fn edit_internal_splits_menu<R: BufRead, W: Write>(
     writer: &mut W,
 ) -> Result<()> {
     let mut table = String::new();
-    write_internal_splits_table(&mut table, &state.plan.internal_splits, false);
+    write_internal_splits_table(&mut table, &state.plan, false);
     write!(writer, "{table}")?;
     match prompt_split_selection(state.plan.internal_splits.len(), reader, writer)? {
         SplitSelection::Back => Ok(()),
@@ -1160,8 +1172,8 @@ fn prompt_split_pause<R: BufRead, W: Write>(
     writer: &mut W,
 ) -> Result<SplitFieldOutcome> {
     let prompt = format!(
-        "Pause in s (aktuell {:.2}, {:.2}–{:.2}, 0/'l' = löschen, Enter = behalten): ",
-        split.pause_duration_sec, policy.min_pause_sec, policy.max_pause_sec
+        "Zusätzliche Pause in s (aktuell {:.2}, max. {:.2}, 0/'l' = löschen, Enter = behalten): ",
+        split.pause_duration_sec, policy.max_pause_sec
     );
     let Some(pause_raw) = prompt_line(reader, writer, &prompt)? else {
         return Ok(SplitFieldOutcome::Keep);
@@ -1261,8 +1273,8 @@ fn read_split_timing<R: BufRead, W: Write>(
         return Ok(None);
     };
     let pause_prompt = format!(
-        "Pause in s ({:.2}–{:.2}): ",
-        policy.min_pause_sec, policy.max_pause_sec
+        "Zusätzliche Pause in s (max. {:.2}): ",
+        policy.max_pause_sec
     );
     let Some(dur) = prompt_decimal_value(reader, writer, &pause_prompt)? else {
         return Ok(None);
