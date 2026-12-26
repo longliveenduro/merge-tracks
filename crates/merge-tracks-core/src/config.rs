@@ -173,6 +173,9 @@ impl Default for PromptConfig {
 }
 
 /// Richtlinien für Pausenlängen in Sekunden.
+///
+/// Alle Werte sind Gesamtpausen: Bereits im Original vorhandene Stille zählt mit,
+/// eingefügt wird nur der fehlende Rest (siehe [`crate::snapper`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PausePolicy {
@@ -194,7 +197,8 @@ impl Default for PausePolicy {
     fn default() -> Self {
         Self {
             after_title_sec: 2.0,
-            between_sections_sec: 1.5,
+            // Issue #34: 0,92 s Originalpause am Absatzübergang waren „genau richtig“.
+            between_sections_sec: 0.9,
             between_tracks_sec: 1.5,
             before_bonus_sec: 3.0,
             min_pause_sec: 0.3,
@@ -992,7 +996,7 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.prompt.template, DEFAULT_PROMPT_TEMPLATE);
         assert_eq!(cfg.pause_policy.after_title_sec, 2.0);
-        assert_eq!(cfg.pause_policy.between_sections_sec, 1.5);
+        assert_eq!(cfg.pause_policy.between_sections_sec, 0.9);
         assert_eq!(cfg.pause_policy.between_tracks_sec, 1.5);
         assert_eq!(cfg.pause_policy.before_bonus_sec, 3.0);
         assert_eq!(cfg.pause_policy.min_pause_sec, 0.3);
@@ -1045,7 +1049,7 @@ mod tests {
         let plan_example = r#"
 [pause_policy]
 after_title_sec = 2.0
-between_sections_sec = 1.5
+between_sections_sec = 0.9
 between_tracks_sec = 1.5
 before_bonus_sec = 3.0
 min_pause_sec = 0.3

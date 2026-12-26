@@ -10,6 +10,7 @@
 - **Austauschbares LLM-Backend:** Provider-agnostisches `LlmAnalyzer`-Trait für spätere Erweiterungen (weitere APIs oder lokales Alignment).
 - **Konfigurierbare Prompt-Templates:** Das Standard-Prompt aus Issue #1 ist vollständig über Konfigurationsdateien (TOML), CLI-Flags und später die GUI anpassbar.
 - **Exaktes Einrasten an Sprechpausen:** Lokale Audio-Inspektion (`ffprobe`) und Stille-Erkennung (`ffmpeg silencedetect`) rasten vom LLM vorgeschlagene Schnittpunkte exakt auf echte Stille-Täler ein; unsichere Stellen werden im Review markiert.
+  Pausenwerte sind Gesamtpausen: Vorhandene Stille zählt mit, eingefügt wird nur der fehlende Rest.
 - **Review- & Editier-Workflow + Vollautomatik:** Vor dem Rendern werden Track-Reihenfolge, interne/externe Pausen, ID3-Tags, Zieldateiname und der generierte `ffmpeg`-Befehl geprüft und bei Bedarf angepasst (`--auto` und `--dry-run` stehen ebenfalls bereit).
 - **Generalisierte `ffmpeg`-Pipeline:** Beliebig viele Tracks und beliebig viele interne Schnittpunkte mit variablen Pausenlängen, Mikro-Fades gegen Klickgeräusche, `cover.png`/`cover.jpg` als `attached_pic`, `libmp3lame` (320 kbit/s, `-write_xing 0`, `-id3v2_version 3`) sowie automatischem Track-Offset (z. B. `n+1`, wenn ein Vorwort Track 1 belegt).
 - **Architektur für CLI & Wayland-GUI:** Gemeinsame Rust-Core-Library (`merge-tracks-core`), schnelles CLI-MVP (`merge-tracks-cli`) und native Ubuntu-26.04-Wayland-GUI (`merge-tracks-gui` mit GTK4, Libadwaita und Relm4).

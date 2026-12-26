@@ -164,8 +164,9 @@ Pausen-Richtlinien:
 """
 
 [pause_policy]
+# Gesamtpausen inkl. vorhandener Stille (siehe 4.4); eingefügt wird nur der fehlende Rest.
 after_title_sec = 2.0
-between_sections_sec = 1.5
+between_sections_sec = 0.9
 between_tracks_sec = 1.5
 before_bonus_sec = 3.0
 min_pause_sec = 0.3
@@ -231,6 +232,7 @@ Unterstützte Platzhalter: `{{transcript_url}}`, `{{transcript_excerpt}}`, `{{tr
    - Multimodale LLM-Zeitstempel sind semantisch treffend, können aber um einige hundert Millisekunden bis ~1,5 s driften.
    - Für jeden vorgeschlagenen internen Schnittpunkt `llm_timestamp_sec` sucht der Snapper im Fenster `±snap_window_sec` (Default `±2.0 s`) das beste Stille-Intervall (gewichtetes Optimum aus Nähe und Stille-Dauer).
    - **Treffer im Fenster:** `snapped_timestamp_sec = mid`, `confidence = High` (bzw. `Medium` bei sehr kurzer Pause).
+   - **Pausenlänge (Issue #34):** Der Vorschlag nennt die gewünschte *Gesamtpause* (auf `[min_pause_sec, max_pause_sec]` begrenzt). Im `MergePlan` steht nur `max(0, Gesamtpause − vorhandene Stille)`; vorhandene Stille wird nie gekürzt. Zwischen Tracks zählen die Stille am Ende des vorherigen und am Anfang des nächsten Tracks mit.
    - **Kein Treffer im Fenster:** Originalzeitstempel bleibt als Vorschlag stehen, jedoch mit `confidence = Low` und einer expliziten Warnung für den Review-Schritt; bei Überlappungen, doppelten Splits (Mindestabstand konfigurierbar) oder Timestamps außerhalb `[0, track_duration]` wird der Split abgelehnt bzw. zur Korrektur markiert.
 
 ### 4.5 LLM-Integration (`LlmAnalyzer`-Trait & Gemini API)
@@ -268,12 +270,12 @@ Der `MergePlan` ist die zentrale, vollständig über `serde` (JSON/TOML) seriali
 
 - `schema_version`: Versionierung des Dateiformats (`1`)
 - `tracks`: Geordnete Liste der Eingabe-Tracks (`index`, `path`, `duration_sec`, `sample_rate`, `channel_layout`, `silence_intervals`)
-- `between_track_pauses`: Pausen zwischen aufeinanderfolgenden Tracks (`after_track_index`, `duration_sec`, `reason`)
+- `between_track_pauses`: Pausen zwischen aufeinanderfolgenden Tracks (`after_track_index`, `duration_sec` = zusätzlich eingefügte Stille, `reason`)
 - `internal_splits`: Interne Schnitt- und Pausenpunkte:
   - `track_index`
   - `llm_timestamp_sec`
   - `snapped_timestamp_sec`
-  - `pause_duration_sec`
+  - `pause_duration_sec` (zusätzlich eingefügte Stille; `0.0` = Originalpause bleibt)
   - `anchor_before` / `anchor_after` (kurze Textanker zur schnellen Prüfung im Review)
   - `reason` (z. B. „Nach Kapitelansage“, „Übergang zu Freie Gedanken“)
   - `confidence` (`High` | `Medium` | `Low`)

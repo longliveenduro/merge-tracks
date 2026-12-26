@@ -74,9 +74,9 @@ pub struct SnapperConfig {
     pub min_split_distance_sec: f64,
     /// Mindestabstand zu Track-Anfang (`0.0`) und Track-Ende (`track_duration`) in Sekunden.
     pub min_edge_distance_sec: f64,
-    /// Untere Grenze für zulässige Pausenlängen in Sekunden.
+    /// Untere Grenze für Gesamtpausen in Sekunden.
     pub min_pause_sec: f64,
-    /// Obere Grenze für zulässige Pausenlängen in Sekunden.
+    /// Obere Grenze für Gesamtpausen und eingefügte Stille in Sekunden.
     pub max_pause_sec: f64,
     /// Gewicht der zeitlichen Distanz zwischen LLM-Zeitstempel und Stille-Tal.
     pub distance_weight: f64,
@@ -184,7 +184,7 @@ pub struct SplitProposal {
     pub track_index: u32,
     /// Vom LLM vorgeschlagener Zeitstempel in Sekunden.
     pub llm_timestamp_sec: f64,
-    /// Gewünschte Pausendauer in Sekunden.
+    /// Gewünschte Gesamtpause in Sekunden, inklusive der bereits vorhandenen Stille.
     pub pause_duration_sec: f64,
     /// Kurzer Textanker unmittelbar vor der Pause.
     #[serde(default)]
@@ -208,19 +208,6 @@ impl SplitProposal {
             anchor_before: String::new(),
             anchor_after: String::new(),
             reason: String::new(),
-        }
-    }
-}
-
-impl From<&InternalSplit> for SplitProposal {
-    fn from(split: &InternalSplit) -> Self {
-        Self {
-            track_index: split.track_index,
-            llm_timestamp_sec: split.llm_timestamp_sec,
-            pause_duration_sec: split.pause_duration_sec,
-            anchor_before: split.anchor_before.clone(),
-            anchor_after: split.anchor_after.clone(),
-            reason: split.reason.clone(),
         }
     }
 }
@@ -434,7 +421,7 @@ impl fmt::Display for SnapWarning {
                 max_pause_sec,
             } => write!(
                 f,
-                "Track {track_index} bei {timestamp_sec:.3} s: Pause von {requested_sec:.3} s auf {clamped_sec:.3} s begrenzt (erlaubt: {min_pause_sec:.3}–{max_pause_sec:.3} s)"
+                "Track {track_index} bei {timestamp_sec:.3} s: Gesamtpause von {requested_sec:.3} s auf {clamped_sec:.3} s begrenzt (erlaubt: {min_pause_sec:.3}–{max_pause_sec:.3} s)"
             ),
             Self::BetweenTrackPauseClamped {
                 after_track_index,
@@ -444,7 +431,7 @@ impl fmt::Display for SnapWarning {
                 max_pause_sec,
             } => write!(
                 f,
-                "Nach Track {after_track_index}: Pause von {requested_sec:.3} s auf {clamped_sec:.3} s begrenzt (erlaubt: {min_pause_sec:.3}–{max_pause_sec:.3} s)"
+                "Nach Track {after_track_index}: Gesamtpause von {requested_sec:.3} s auf {clamped_sec:.3} s begrenzt (erlaubt: {min_pause_sec:.3}–{max_pause_sec:.3} s)"
             ),
         }
     }
@@ -520,7 +507,7 @@ pub enum PlanValidationIssue {
         /// Mindestabstand zum Rand in Sekunden.
         min_edge_distance_sec: f64,
     },
-    /// Die Pausendauer eines internen Splits liegt außerhalb `[min_pause_sec, max_pause_sec]`.
+    /// Die eingefügte Stille eines internen Splits überschreitet `max_pause_sec`.
     SplitPauseOutOfRange {
         /// Index in `plan.internal_splits`.
         split_index: usize,
@@ -528,12 +515,10 @@ pub enum PlanValidationIssue {
         track_index: u32,
         /// Gefundene Pausendauer in Sekunden.
         pause_duration_sec: f64,
-        /// Untere Grenze in Sekunden.
-        min_pause_sec: f64,
         /// Obere Grenze in Sekunden.
         max_pause_sec: f64,
     },
-    /// Eine Pause zwischen zwei Tracks liegt außerhalb `[min_pause_sec, max_pause_sec]`.
+    /// Die eingefügte Stille zwischen zwei Tracks überschreitet `max_pause_sec`.
     BetweenTrackPauseOutOfRange {
         /// Index in `plan.between_track_pauses`.
         pause_index: usize,
@@ -541,8 +526,6 @@ pub enum PlanValidationIssue {
         after_track_index: u32,
         /// Gefundene Pausendauer in Sekunden.
         pause_duration_sec: f64,
-        /// Untere Grenze in Sekunden.
-        min_pause_sec: f64,
         /// Obere Grenze in Sekunden.
         max_pause_sec: f64,
     },
@@ -596,21 +579,19 @@ impl fmt::Display for PlanValidationIssue {
                 split_index,
                 track_index,
                 pause_duration_sec,
-                min_pause_sec,
                 max_pause_sec,
             } => write!(
                 f,
-                "Split #{split_index} (Track {track_index}): Pause {pause_duration_sec:.3} s liegt außerhalb [{min_pause_sec:.3} s, {max_pause_sec:.3} s]"
+                "Split #{split_index} (Track {track_index}): Pause {pause_duration_sec:.3} s überschreitet {max_pause_sec:.3} s"
             ),
             Self::BetweenTrackPauseOutOfRange {
                 pause_index,
                 after_track_index,
                 pause_duration_sec,
-                min_pause_sec,
                 max_pause_sec,
             } => write!(
                 f,
-                "Zwischen-Track-Pause #{pause_index} (nach Track {after_track_index}): Pause {pause_duration_sec:.3} s liegt außerhalb [{min_pause_sec:.3} s, {max_pause_sec:.3} s]"
+                "Zwischen-Track-Pause #{pause_index} (nach Track {after_track_index}): Pause {pause_duration_sec:.3} s überschreitet {max_pause_sec:.3} s"
             ),
             Self::SplitsTooCloseOrOverlapping {
                 track_index,
@@ -729,14 +710,22 @@ pub fn normalize_between_track_pauses(
 }
 
 /// Wendet Snapping und Pausen-Begrenzung direkt auf einen [`MergePlan`] an und validiert ihn.
+///
+/// `proposals` und `plan.between_track_pauses` müssen Gesamtpausen enthalten (LLM-Vorschlag).
+/// Danach steht im Plan nur noch die im Original fehlende Stille; die Funktion darf
+/// deshalb nicht ein zweites Mal auf denselben Plan angewendet werden.
 pub fn apply_to_merge_plan(
     plan: &mut MergePlan,
     proposals: &[SplitProposal],
     config: &SnapperConfig,
 ) -> Result<SnapResult, SnapperError> {
     let mut result = snap_proposals(&plan.tracks, proposals, config)?;
-    let (normalized_pauses, pause_warnings) =
+    let (mut normalized_pauses, pause_warnings) =
         normalize_between_track_pauses(&plan.between_track_pauses, config)?;
+    for pause in &mut normalized_pauses {
+        let existing = plan.existing_silence_after_track(pause.after_track_index);
+        pause.duration_sec = missing_silence_sec(pause.duration_sec, existing);
+    }
     plan.internal_splits = result.splits.clone();
     plan.between_track_pauses = normalized_pauses;
     result.warnings.extend(pause_warnings);
@@ -1209,11 +1198,15 @@ fn finalize_split(
     } else {
         Some(messages.join("; "))
     };
+    let existing = candidate
+        .matched_silence
+        .as_ref()
+        .map_or(0.0, |(_, interval)| interval.duration_sec);
     let split = InternalSplit {
         track_index: candidate.proposal.track_index,
         llm_timestamp_sec: candidate.proposal.llm_timestamp_sec,
         snapped_timestamp_sec: candidate.snapped_timestamp_sec,
-        pause_duration_sec: clamped,
+        pause_duration_sec: missing_silence_sec(clamped, existing),
         anchor_before: candidate.proposal.anchor_before,
         anchor_after: candidate.proposal.anchor_after,
         reason: candidate.proposal.reason,
@@ -1223,9 +1216,15 @@ fn finalize_split(
     (split, warnings)
 }
 
+/// Stille, die noch fehlt, damit an einer Stelle insgesamt `target_sec` zu hören sind.
+/// Vorhandene Stille wird nie gekürzt; gerundet auf Millisekunden.
+fn missing_silence_sec(target_sec: f64, existing_sec: f64) -> f64 {
+    ((target_sec - existing_sec).max(0.0) * 1000.0).round() / 1000.0
+}
+
+/// Negative und nicht endliche Werte weist bereits [`MergePlan::validate`] ab.
 fn is_pause_in_range(pause_sec: f64, config: &SnapperConfig) -> bool {
-    pause_sec >= config.min_pause_sec - EPSILON_SEC
-        && pause_sec <= config.max_pause_sec + EPSILON_SEC
+    pause_sec <= config.max_pause_sec + EPSILON_SEC
 }
 
 fn collect_split_issues(
@@ -1262,7 +1261,6 @@ fn collect_split_issues(
             split_index,
             track_index: split.track_index,
             pause_duration_sec: split.pause_duration_sec,
-            min_pause_sec: config.min_pause_sec,
             max_pause_sec: config.max_pause_sec,
         });
     }
@@ -1286,7 +1284,6 @@ fn collect_between_track_pause_issues(
                 pause_index,
                 after_track_index: pause.after_track_index,
                 pause_duration_sec: pause.duration_sec,
-                min_pause_sec: config.min_pause_sec,
                 max_pause_sec: config.max_pause_sec,
             });
         }
@@ -1685,7 +1682,10 @@ mod tests {
 
         let res = snap_proposals(&tracks, &proposals, &cfg).expect("snap");
         assert_eq!(res.splits.len(), 2);
-        assert!(approx_eq(res.splits[0].pause_duration_sec, 0.5));
+        // 0,1 s wird auf 0,5 s begrenzt; das 1,0-s-Tal deckt das bereits ab.
+        assert!(approx_eq(res.splits[0].pause_duration_sec, 0.0));
+        let clamp_warn = res.splits[0].warning.as_deref().expect("clamp warning");
+        assert!(clamp_warn.contains("begrenzt"));
         assert!(approx_eq(res.splits[1].pause_duration_sec, 3.0));
         let combined_warn = res.splits[1].warning.as_deref().expect("combined warning");
         assert!(combined_warn.contains("Kein Stille-Tal"));
@@ -1776,7 +1776,7 @@ mod tests {
             confidence: Confidence::High,
             warning: None,
         });
-        plan.between_track_pauses[0].duration_sec = 0.05;
+        plan.between_track_pauses[0].duration_sec = 5.5;
 
         let err = validate_merge_plan_splits(&plan, &cfg, SplitValidationMode::AllowLowConfidence)
             .expect_err("broken plan must fail");
@@ -1853,24 +1853,59 @@ mod tests {
     }
 
     #[test]
-    fn proposal_from_internal_split_preserves_metadata_fields() {
-        let split = InternalSplit {
-            track_index: 3,
-            llm_timestamp_sec: 12.3,
-            snapped_timestamp_sec: 12.5,
-            pause_duration_sec: 2.0,
-            anchor_before: "Vorher.".to_owned(),
-            anchor_after: "Nachher.".to_owned(),
-            reason: "Abschnitt".to_owned(),
-            confidence: Confidence::High,
-            warning: None,
-        };
-        let prop = SplitProposal::from(&split);
-        assert_eq!(prop.track_index, 3);
-        assert!(approx_eq(prop.llm_timestamp_sec, 12.3));
-        assert!(approx_eq(prop.pause_duration_sec, 2.0));
-        assert_eq!(prop.anchor_before, "Vorher.");
-        assert_eq!(prop.anchor_after, "Nachher.");
-        assert_eq!(prop.reason, "Abschnitt");
+    fn pause_values_are_totals_so_only_missing_silence_is_inserted() {
+        // Gemessene Stille-Längen aus Issue #34 (#1, #2, #17, #18) und ein Punkt ohne Stille.
+        let tracks = vec![track(
+            1,
+            100.0,
+            vec![
+                silence(9.28, 10.72),
+                silence(29.195, 30.805),
+                silence(49.13, 50.87),
+                silence(69.54, 70.46),
+            ],
+        )];
+        let proposals = vec![
+            SplitProposal::new(1, 10.0, 2.0),
+            SplitProposal::new(1, 30.0, 3.0),
+            SplitProposal::new(1, 50.0, 0.9),
+            SplitProposal::new(1, 70.0, 0.9),
+            SplitProposal::new(1, 90.0, 0.9),
+        ];
+
+        let result = snap_proposals(&tracks, &proposals, &SnapperConfig::default()).expect("snap");
+
+        let inserted: Vec<f64> = result.splits.iter().map(|s| s.pause_duration_sec).collect();
+        assert_eq!(inserted, vec![0.56, 1.39, 0.0, 0.0, 0.9]);
+    }
+
+    #[test]
+    fn between_track_pauses_count_trailing_and_leading_silence() {
+        let cfg = SnapperConfig::default();
+        let tracks = vec![
+            track(1, 30.0, vec![silence(29.71, 30.0)]),
+            track(2, 25.0, vec![silence(0.0, 0.4)]),
+            track(3, 25.0, vec![silence(22.0, 25.0)]),
+            track(4, 25.0, Vec::new()),
+        ];
+        let mut plan = MergePlan::new(tracks, AudioMetadata::default(), EncodingProfile::default());
+        for after_track_index in 1..=3 {
+            plan.between_track_pauses.push(BetweenTrackPause {
+                after_track_index,
+                duration_sec: 1.5,
+                reason: String::new(),
+            });
+        }
+
+        apply_to_merge_plan(&mut plan, &[], &cfg).expect("apply");
+
+        let inserted: Vec<f64> = plan
+            .between_track_pauses
+            .iter()
+            .map(|p| p.duration_sec)
+            .collect();
+        assert_eq!(inserted, vec![0.81, 1.5, 0.0]);
+        validate_merge_plan_splits(&plan, &cfg, SplitValidationMode::RejectLowConfidence)
+            .expect("0.0 s (Originalpause behalten) ist zulässig");
     }
 }

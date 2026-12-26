@@ -240,6 +240,8 @@ async fn end_to_end_pipeline_snaps_silence_and_exports_tagged_mp3_with_cover() {
     let split = &outcome.plan.internal_splits[0];
     assert_eq!(split.confidence, Confidence::High);
     assert_close(split.snapped_timestamp_sec, 1.9, 0.15, "Snapped-Timestamp");
+    // Gewünscht sind 2,0 s gesamt; 0,8 s Stille sind schon da (Issue #34).
+    assert_close(split.pause_duration_sec, 1.2, 0.1, "Nur fehlende Stille");
 
     // Heterogenitäts-Warnung (44100 stereo vs. 22050 mono) muss gesammelt worden sein.
     assert!(

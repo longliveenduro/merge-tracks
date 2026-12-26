@@ -676,7 +676,9 @@ fn build_pause_expander(
 ) -> (adw::ExpanderRow, [adw::SpinRow; 6]) {
     let expander = adw::ExpanderRow::builder()
         .title("Pausen-Defaults (Sekunden)")
-        .subtitle("Nach Titel, zwischen Abschnitten/Tracks, vor Bonus, Min/Max")
+        .subtitle(
+            "Gesamtpausen inkl. vorhandener Stille: Titel, Abschnitte, Tracks, Bonus, Min/Max",
+        )
         .use_markup(false)
         .build();
     let rows = [

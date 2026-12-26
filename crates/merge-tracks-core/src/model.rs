@@ -22,6 +22,9 @@ pub const MERGE_PLAN_SCHEMA_VERSION: u32 = 1;
 
 const MIDPOINT_TOLERANCE_SEC: f64 = 1e-6;
 
+/// Abstand zum Track-Rand, bis zu dem eine Stille noch als Rand-Stille zählt.
+const TRACK_EDGE_TOLERANCE_SEC: f64 = 0.05;
+
 /// Fehler beim Parsen, Serialisieren oder Validieren eines [`MergePlan`].
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
@@ -165,6 +168,33 @@ pub struct TrackInfo {
 }
 
 impl TrackInfo {
+    /// Länge des erkannten Stille-Intervalls, das `timestamp_sec` enthält (sonst `0.0`).
+    #[must_use]
+    pub fn silence_at(&self, timestamp_sec: f64) -> f64 {
+        self.silence_intervals
+            .iter()
+            .find(|iv| iv.start_sec <= timestamp_sec && timestamp_sec <= iv.end_sec)
+            .map_or(0.0, |iv| iv.duration_sec)
+    }
+
+    /// Länge der Stille direkt am Track-Anfang (`0.0`, falls keine erkannt wurde).
+    #[must_use]
+    pub fn leading_silence_sec(&self) -> f64 {
+        self.silence_intervals
+            .first()
+            .filter(|iv| iv.start_sec <= TRACK_EDGE_TOLERANCE_SEC)
+            .map_or(0.0, |iv| iv.duration_sec)
+    }
+
+    /// Länge der Stille direkt am Track-Ende (`0.0`, falls keine erkannt wurde).
+    #[must_use]
+    pub fn trailing_silence_sec(&self) -> f64 {
+        self.silence_intervals
+            .last()
+            .filter(|iv| iv.end_sec >= self.duration_sec - TRACK_EDGE_TOLERANCE_SEC)
+            .map_or(0.0, |iv| iv.duration_sec)
+    }
+
     /// Prüft Dauer, Sample-Rate, Kanal-Layout und alle Stille-Intervalle.
     pub fn validate(&self) -> Result<(), ModelError> {
         ensure_non_negative_finite("tracks.duration_sec", self.duration_sec)?;
@@ -188,7 +218,8 @@ impl TrackInfo {
 pub struct BetweenTrackPause {
     /// Index des Tracks, nach dem diese Pause eingefügt wird.
     pub after_track_index: u32,
-    /// Dauer der Pause in Sekunden.
+    /// Im LLM-Vorschlag die gewünschte Gesamtpause, im [`MergePlan`] die
+    /// zusätzlich zur vorhandenen Stille einzufügende Dauer in Sekunden.
     pub duration_sec: f64,
     /// Kurze Begründung für den Review-Schritt.
     #[serde(default)]
@@ -216,6 +247,13 @@ pub enum Confidence {
     Low,
 }
 
+/// Kompakte Anzeige einer Pause für Review und Zusammenfassungen,
+/// z. B. `+0.56 s (Original 1.44 s)`.
+#[must_use]
+pub fn format_pause_with_original(added_sec: f64, original_sec: f64) -> String {
+    format!("+{added_sec:.2} s (Original {original_sec:.2} s)")
+}
+
 /// Interner Schnitt- und Pausenpunkt innerhalb eines einzelnen Tracks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -226,7 +264,8 @@ pub struct InternalSplit {
     pub llm_timestamp_sec: f64,
     /// Auf ein Stille-Tal eingerasteter Zielzeitstempel in Sekunden.
     pub snapped_timestamp_sec: f64,
-    /// Einzufügende Pausendauer in Sekunden.
+    /// Zusätzlich zur vorhandenen Stille einzufügende Dauer in Sekunden
+    /// (`0.0`: die Originalpause bleibt unverändert).
     pub pause_duration_sec: f64,
     /// Kurzer Textanker unmittelbar vor der Pause.
     #[serde(default)]
@@ -424,6 +463,31 @@ impl MergePlan {
         validate_between_track_pauses(&self.between_track_pauses, &track_indices)?;
         validate_internal_splits(&self.internal_splits, &track_indices)?;
         Ok(())
+    }
+
+    /// Stille, die im Original bereits am Schnittpunkt von `split` vorhanden ist.
+    #[must_use]
+    pub fn existing_silence_at_split(&self, split: &InternalSplit) -> f64 {
+        self.tracks
+            .iter()
+            .find(|t| t.index == split.track_index)
+            .map_or(0.0, |t| t.silence_at(split.snapped_timestamp_sec))
+    }
+
+    /// Stille, die im Original bereits an der Grenze nach `after_track_index` liegt
+    /// (Ende dieses Tracks plus Anfang des in Plan-Reihenfolge nächsten).
+    #[must_use]
+    pub fn existing_silence_after_track(&self, after_track_index: u32) -> f64 {
+        let mut tracks = self
+            .tracks
+            .iter()
+            .skip_while(|t| t.index != after_track_index);
+        match (tracks.next(), tracks.next()) {
+            (Some(current), Some(next)) => {
+                current.trailing_silence_sec() + next.leading_silence_sec()
+            }
+            _ => 0.0,
+        }
     }
 
     /// Berechnet die erwartete Gesamtdauer aus Tracks, externen und internen Pausen.
@@ -755,6 +819,20 @@ mod tests {
             bad_mid.validate(),
             Err(ModelError::InvalidValue { .. })
         ));
+    }
+
+    #[test]
+    fn existing_silence_is_reported_for_splits_and_track_boundaries() {
+        // sample_full_plan: Stille 4,0–5,2 s in Track 1, Split #1 bei 4,6 s.
+        let plan = sample_full_plan();
+        let split = plan.internal_splits[0].clone();
+        assert!((plan.existing_silence_at_split(&split) - 1.2).abs() < 1e-9);
+        assert_eq!(plan.tracks[0].silence_at(9.0), 0.0);
+        assert_eq!(plan.existing_silence_after_track(99), 0.0);
+        assert_eq!(
+            format_pause_with_original(0.56, 1.44),
+            "+0.56 s (Original 1.44 s)"
+        );
     }
 
     #[test]

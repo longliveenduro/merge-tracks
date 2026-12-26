@@ -5,8 +5,8 @@ use std::io::Write;
 use std::path::Path;
 
 use merge_tracks_core::{
-    AudioMetadata, BetweenTrackPause, Confidence, ExportProgress, FfmpegCommandSpec, InternalSplit,
-    MergePlan, PipelineEvent, PipelineWarning, TrackInfo,
+    AudioMetadata, Confidence, ExportProgress, FfmpegCommandSpec, InternalSplit, MergePlan,
+    PipelineEvent, PipelineWarning, TrackInfo, format_pause_with_original,
 };
 
 /// Daten zur Anzeige einer vollständigen Plan-Zusammenfassung auf `stdout`.
@@ -42,8 +42,8 @@ pub fn format_plan_summary(ctx: &SummaryContext<'_>) -> String {
     );
     write_cover_line(&mut out, ctx.plan);
     write_tracks_section(&mut out, &ctx.plan.tracks);
-    write_between_pauses_section(&mut out, &ctx.plan.between_track_pauses);
-    write_internal_splits_section(&mut out, &ctx.plan.internal_splits);
+    write_between_pauses_section(&mut out, ctx.plan);
+    write_internal_splits_section(&mut out, ctx.plan);
     write_metadata_section(&mut out, &ctx.plan.metadata);
     write_notes_and_warnings(&mut out, ctx.llm_notes, ctx.warnings);
     let _ = writeln!(out, "\nFFmpeg-Befehl:");
@@ -150,7 +150,8 @@ fn write_tracks_section(out: &mut String, tracks: &[TrackInfo]) {
     }
 }
 
-fn write_between_pauses_section(out: &mut String, pauses: &[BetweenTrackPause]) {
+fn write_between_pauses_section(out: &mut String, plan: &MergePlan) {
+    let pauses = &plan.between_track_pauses;
     let _ = writeln!(out, "\nPausen zwischen Tracks ({}):", pauses.len());
     if pauses.is_empty() {
         let _ = writeln!(out, "  (keine)");
@@ -158,15 +159,18 @@ fn write_between_pauses_section(out: &mut String, pauses: &[BetweenTrackPause]) 
     }
     for pause in pauses {
         let reason = optional_dash(&pause.reason);
+        let original = plan.existing_silence_after_track(pause.after_track_index);
         let _ = writeln!(
             out,
-            "  - Nach Track {}: {:.2} s – {reason}",
-            pause.after_track_index, pause.duration_sec
+            "  - Nach Track {}: {} – {reason}",
+            pause.after_track_index,
+            format_pause_with_original(pause.duration_sec, original)
         );
     }
 }
 
-fn write_internal_splits_section(out: &mut String, splits: &[InternalSplit]) {
+fn write_internal_splits_section(out: &mut String, plan: &MergePlan) {
+    let splits = &plan.internal_splits;
     let _ = writeln!(out, "\nInterne Schnitt-/Pausenpunkte ({}):", splits.len());
     if splits.is_empty() {
         let _ = writeln!(out, "  (keine)");
@@ -176,11 +180,14 @@ fn write_internal_splits_section(out: &mut String, splits: &[InternalSplit]) {
         let confidence = format_confidence(split.confidence);
         let _ = writeln!(
             out,
-            "  - Track {} @ {:.2} s (LLM {:.2} s): +{:.2} s [{confidence}] – {}",
+            "  - Track {} @ {:.2} s (LLM {:.2} s): {} [{confidence}] – {}",
             split.track_index,
             split.snapped_timestamp_sec,
             split.llm_timestamp_sec,
-            split.pause_duration_sec,
+            format_pause_with_original(
+                split.pause_duration_sec,
+                plan.existing_silence_at_split(split)
+            ),
             optional_dash(&split.reason)
         );
         write_split_details(out, split);
