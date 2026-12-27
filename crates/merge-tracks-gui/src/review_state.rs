@@ -459,9 +459,11 @@ impl ReviewState {
 
     fn default_split_pause_sec(&self) -> f64 {
         let policy = &self.config.pause_policy;
+        // Kein `clamp`: Das panikt, sobald `max_pause_sec` unter der Untergrenze liegt.
         policy
             .between_sections_sec
-            .clamp(MIN_RESTORE_PAUSE_SEC, policy.max_pause_sec)
+            .max(MIN_RESTORE_PAUSE_SEC)
+            .min(policy.max_pause_sec)
     }
 
     /// Setzt die zusätzliche Pausendauer eines internen Splits.
@@ -1230,6 +1232,20 @@ mod tests {
         assert!(!state.internal_split_rows()[0].enabled);
         state.set_split_enabled(split_id, true);
         assert!((state.internal_split_rows()[0].added_sec - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn enabling_split_with_tiny_max_pause_does_not_panic() {
+        let dir = tempdir().expect("tempdir");
+        let mut state = make_real_state(dir.path());
+        state.config.pause_policy.max_pause_sec = 0.4;
+        // Ohne gemerkte Dauer greift der Standardwert aus der Pausen-Richtlinie.
+        state.remembered_split_pauses.clear();
+        let split_id = state.internal_split_rows()[0].id;
+
+        state.set_split_enabled(split_id, true);
+
+        assert!((state.internal_split_rows()[0].added_sec - 0.4).abs() < 1e-6);
     }
 
     #[test]
