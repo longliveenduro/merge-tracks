@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 use crate::audio::{AudioError, AudioFormatReport, AudioTools};
-use crate::config::{Config, ConfigError, ConfigOverrides, MetadataDefaults, PromptContext};
+use crate::config::{
+    Config, ConfigError, ConfigOverrides, MetadataDefaults, PromptContext, default_user_config_path,
+};
 use crate::discovery::{DiscoveryError, DiscoveryResult, discover_directory};
 use crate::ffmpeg::{
     ExportOptions, ExportProgress, ExportResult, FfmpegCommandSpec, FfmpegError,
@@ -156,6 +158,19 @@ pub enum UserConfigSource {
     Custom(PathBuf),
     /// Keine Benutzerkonfiguration laden (nützlich für isolierte Tests).
     Disabled,
+}
+
+impl UserConfigSource {
+    /// Pfad der Benutzerkonfigurationsdatei (`None`, wenn keine verwendet wird
+    /// oder weder `XDG_CONFIG_HOME` noch `HOME` gesetzt sind).
+    #[must_use]
+    pub fn path(&self) -> Option<PathBuf> {
+        match self {
+            Self::SystemDefault => default_user_config_path(),
+            Self::Custom(path) => Some(path.clone()),
+            Self::Disabled => None,
+        }
+    }
 }
 
 /// Eingabequelle für ein optionales Transcript.

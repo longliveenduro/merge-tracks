@@ -99,6 +99,26 @@ pub enum ConfigError {
         source: toml::de::Error,
     },
 
+    /// Vorhandene Konfigurationsdatei ließ sich nicht zum Bearbeiten parsen.
+    #[error("Konfigurationsdatei '{path}' enthält ungültiges TOML: {source}")]
+    EditFile {
+        /// Pfad zur betroffenen Datei.
+        path: PathBuf,
+        /// Ursprünglicher Fehler des formaterhaltenden TOML-Parsers.
+        #[source]
+        source: toml_edit::TomlError,
+    },
+
+    /// Konfigurationsdatei konnte nicht geschrieben werden.
+    #[error("Konfigurationsdatei '{path}' konnte nicht geschrieben werden: {source}")]
+    WriteFile {
+        /// Pfad zur betroffenen Datei.
+        path: PathBuf,
+        /// Ursprünglicher I/O-Fehler.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// TOML-Zeichenkette konnte nicht geparst werden.
     #[error("Ungültiges TOML in der Konfiguration: {0}")]
     ParseToml(#[from] toml::de::Error),
@@ -195,14 +215,15 @@ pub struct PausePolicy {
 
 impl Default for PausePolicy {
     fn default() -> Self {
+        // Issue #40: Standardwerte laut Vorgabe.
         Self {
-            after_title_sec: 2.0,
+            after_title_sec: 1.5,
             // Issue #34: 0,92 s Originalpause am Absatzübergang waren „genau richtig“.
             between_sections_sec: 0.9,
-            between_tracks_sec: 1.5,
-            before_bonus_sec: 3.0,
+            between_tracks_sec: 1.0,
+            before_bonus_sec: 1.5,
             min_pause_sec: 0.3,
-            max_pause_sec: 5.0,
+            max_pause_sec: 1.5,
         }
     }
 }
@@ -995,12 +1016,12 @@ mod tests {
     fn default_pause_and_silence_values_match_plan() {
         let cfg = Config::default();
         assert_eq!(cfg.prompt.template, DEFAULT_PROMPT_TEMPLATE);
-        assert_eq!(cfg.pause_policy.after_title_sec, 2.0);
+        assert_eq!(cfg.pause_policy.after_title_sec, 1.5);
         assert_eq!(cfg.pause_policy.between_sections_sec, 0.9);
-        assert_eq!(cfg.pause_policy.between_tracks_sec, 1.5);
-        assert_eq!(cfg.pause_policy.before_bonus_sec, 3.0);
+        assert_eq!(cfg.pause_policy.between_tracks_sec, 1.0);
+        assert_eq!(cfg.pause_policy.before_bonus_sec, 1.5);
         assert_eq!(cfg.pause_policy.min_pause_sec, 0.3);
-        assert_eq!(cfg.pause_policy.max_pause_sec, 5.0);
+        assert_eq!(cfg.pause_policy.max_pause_sec, 1.5);
         assert_eq!(cfg.silence.noise_db, -35.0);
         assert_eq!(cfg.silence.min_duration_sec, 0.25);
         assert_eq!(cfg.silence.snap_window_sec, 2.0);
@@ -1048,12 +1069,12 @@ mod tests {
 
         let plan_example = r#"
 [pause_policy]
-after_title_sec = 2.0
+after_title_sec = 1.5
 between_sections_sec = 0.9
-between_tracks_sec = 1.5
-before_bonus_sec = 3.0
+between_tracks_sec = 1.0
+before_bonus_sec = 1.5
 min_pause_sec = 0.3
-max_pause_sec = 5.0
+max_pause_sec = 1.5
 
 [metadata_defaults]
 album = "Der Antichrist"
@@ -1115,7 +1136,7 @@ between_tracks_sec = 2.2
         assert_eq!(cfg.metadata_defaults.artist, "Friedrich Nietzsche");
         assert_eq!(cfg.metadata_defaults.album, "Der Antichrist");
         assert_eq!(cfg.pause_policy.between_tracks_sec, 2.2);
-        assert_eq!(cfg.pause_policy.after_title_sec, 2.0);
+        assert_eq!(cfg.pause_policy.after_title_sec, 1.5);
         assert_eq!(cfg.encoding.bitrate, "320k");
     }
 
@@ -1389,7 +1410,7 @@ min_edge_distance_sec = 0.5
         assert!(rendered.contains("Kapitel 58 Text"));
         assert!(rendered.contains("track1.mp3 (12.5s)"));
         assert!(rendered.contains("track1.mp3: [4.2s]"));
-        assert!(rendered.contains("Nach Titel/Kapitelansage: 2 s"));
+        assert!(rendered.contains("Nach Titel/Kapitelansage: 1.5 s"));
     }
 
     #[test]

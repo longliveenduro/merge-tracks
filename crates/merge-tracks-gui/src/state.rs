@@ -18,7 +18,8 @@ use merge_tracks_core::{
     DiscoveryWarning, ExportProgress, GEMINI_API_KEY_ENV, InternalSplit, KeyringAvailability,
     LlmOverrides, MergePlan, PipelineError, PipelineEvent, PipelineStage, PipelineWarning,
     TrackInfo, TranscriptInput, UserConfigSource, discover_directory, format_pause_with_original,
-    is_google_doc_url, load_pipeline_config, parse_track_filename,
+    is_google_doc_url, load_pipeline_config, parse_track_filename, reset_user_pause_policy,
+    save_user_pause_policy,
 };
 
 pub use merge_tracks_core::read_env_api_key;
@@ -146,6 +147,37 @@ pub fn resolve_analysis_api_key_input(
     ))
 }
 
+/// Auswahl eines der sechs Pausen-Default-Felder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseField {
+    /// Pause nach Buchtitel / Kapitelansage.
+    AfterTitle,
+    /// Pause zwischen inhaltlichen Abschnitten.
+    BetweenSections,
+    /// Standardpause zwischen zwei MP3-Tracks.
+    BetweenTracks,
+    /// Pause vor einem Bonus-Abschnitt.
+    BeforeBonus,
+    /// Untere Grenze für erzeugte Pausen.
+    MinPause,
+    /// Obere Grenze für erzeugte Pausen.
+    MaxPause,
+}
+
+impl PauseField {
+    fn assign(self, policy: &mut PausePolicy, value: f64) {
+        let target = match self {
+            Self::AfterTitle => &mut policy.after_title_sec,
+            Self::BetweenSections => &mut policy.between_sections_sec,
+            Self::BetweenTracks => &mut policy.between_tracks_sec,
+            Self::BeforeBonus => &mut policy.before_bonus_sec,
+            Self::MinPause => &mut policy.min_pause_sec,
+            Self::MaxPause => &mut policy.max_pause_sec,
+        };
+        *target = value;
+    }
+}
+
 /// Editierbarer Formular- und Konfigurationszustand des Hauptfensters.
 #[derive(Clone, PartialEq)]
 pub struct GuiSettings {
@@ -163,6 +195,8 @@ pub struct GuiSettings {
     pub prompt_template: String,
     /// Konfigurierbare Pausen-Defaults in Sekunden.
     pub pause_policy: PausePolicy,
+    /// Dauerhaft zu speichernde Pausen-Defaults ohne Ordnerkonfiguration (Issue #40).
+    pub user_pause_policy: PausePolicy,
     /// Konfigurierter Gemini-Modellname.
     pub llm_model: String,
     /// Optionaler Sitzungs-API-Schlüssel (ausschließlich im RAM, nie gespeichert/geloggt).
@@ -179,6 +213,7 @@ impl fmt::Debug for GuiSettings {
             .field("overwrite", &self.overwrite)
             .field("prompt_template", &self.prompt_template)
             .field("pause_policy", &self.pause_policy)
+            .field("user_pause_policy", &self.user_pause_policy)
             .field("llm_model", &self.llm_model)
             .field("session_api_key", &REDACTED_MARKER)
             .finish()
@@ -211,6 +246,7 @@ impl GuiSettings {
             overwrite: false,
             prompt_template: config.prompt.template.clone(),
             pause_policy: config.pause_policy.clone(),
+            user_pause_policy: config.pause_policy.clone(),
             llm_model: config.llm.model.clone(),
             session_api_key: String::new(),
         }
@@ -224,6 +260,11 @@ impl GuiSettings {
     ) -> Result<(), String> {
         let config = load_pipeline_config(Some(dir), user_config, ConfigOverrides::default())
             .map_err(|err| err.to_string())?;
+        // Ohne Ordnerschicht neu lesen: Nur diese Werte werden später gespeichert.
+        if let Ok(user_level) = load_pipeline_config(None, user_config, ConfigOverrides::default())
+        {
+            self.user_pause_policy = user_level.pause_policy;
+        }
         self.prompt_template = config.prompt.template;
         self.pause_policy = config.pause_policy;
         self.llm_model = config.llm.model;
@@ -235,9 +276,25 @@ impl GuiSettings {
         self.prompt_template = DEFAULT_PROMPT_TEMPLATE.to_owned();
     }
 
-    /// Setzt alle Pausen-Defaults auf die Standardwerte zurück.
-    pub fn reset_pause_defaults(&mut self) {
+    /// Übernimmt einen im Formular geänderten Pausenwert (auf 10 ms gerundet).
+    pub fn set_pause_default(&mut self, field: PauseField, value: f64) {
+        let rounded = (value * 100.0).round() / 100.0;
+        field.assign(&mut self.pause_policy, rounded);
+        field.assign(&mut self.user_pause_policy, rounded);
+    }
+
+    /// Speichert die Pausen-Defaults in der Benutzerkonfiguration.
+    pub fn persist_pause_defaults(&self, user_config: &UserConfigSource) -> Result<(), String> {
+        let path = user_config_target(user_config)?;
+        save_user_pause_policy(&path, &self.user_pause_policy).map_err(|err| err.to_string())
+    }
+
+    /// Setzt alle Pausen-Defaults zurück und entfernt sie aus der Benutzerkonfiguration.
+    pub fn reset_pause_defaults(&mut self, user_config: &UserConfigSource) -> Result<(), String> {
         self.pause_policy = PausePolicy::default();
+        self.user_pause_policy = PausePolicy::default();
+        let path = user_config_target(user_config)?;
+        reset_user_pause_policy(&path).map_err(|err| err.to_string())
     }
 
     /// Liefert die klassifizierte Transcript-Quelle oder `None` bei leerem Feld.
@@ -311,6 +368,13 @@ impl GuiSettings {
         }
         Ok(dir.clone())
     }
+}
+
+fn user_config_target(user_config: &UserConfigSource) -> Result<PathBuf, String> {
+    user_config.path().ok_or_else(|| {
+        "Kein Speicherort für die Benutzerkonfiguration (HOME bzw. XDG_CONFIG_HOME fehlt)."
+            .to_owned()
+    })
 }
 
 /// Prüft ein Prompt-Template sofort für Live-Feedback im Editor.
@@ -1156,6 +1220,78 @@ mod tests {
         assert!(
             settings
                 .build_analyze_request(UserConfigSource::Disabled)
+                .is_err()
+        );
+    }
+
+    fn restart(user_config: &UserConfigSource) -> PausePolicy {
+        let (settings, warning) = GuiSettings::load_initial(user_config);
+        assert_eq!(warning, None);
+        settings.pause_policy
+    }
+
+    #[test]
+    fn pause_defaults_survive_restart_until_reset() {
+        let home = tempdir().expect("tempdir");
+        let user_config = UserConfigSource::Custom(home.path().join("merge-tracks/config.toml"));
+        assert_eq!(restart(&user_config), PausePolicy::default());
+
+        let (mut settings, _) = GuiSettings::load_initial(&user_config);
+        settings.set_pause_default(PauseField::BetweenTracks, 1.200_000_000_000_000_2);
+        settings.persist_pause_defaults(&user_config).expect("save");
+        assert_eq!(restart(&user_config).between_tracks_sec, 1.2);
+        assert_eq!(restart(&user_config), settings.pause_policy);
+
+        settings.reset_pause_defaults(&user_config).expect("reset");
+        assert_eq!(restart(&user_config), PausePolicy::default());
+    }
+
+    #[test]
+    fn folder_overrides_are_not_persisted_as_user_defaults() {
+        let home = tempdir().expect("tempdir");
+        let user_config = UserConfigSource::Custom(home.path().join("config.toml"));
+        let chapter = tempdir().expect("chapter");
+        fs::write(
+            chapter.path().join(".merge-tracks.toml"),
+            "[pause_policy]\nbetween_tracks_sec = 1.4\n",
+        )
+        .expect("write project config");
+
+        let (mut settings, _) = GuiSettings::load_initial(&user_config);
+        settings
+            .apply_folder_defaults(chapter.path(), &user_config)
+            .expect("folder defaults");
+        settings.set_pause_default(PauseField::AfterTitle, 1.8);
+        settings.persist_pause_defaults(&user_config).expect("save");
+
+        assert_eq!(settings.pause_policy.between_tracks_sec, 1.4);
+        assert_eq!(restart(&user_config).after_title_sec, 1.8);
+        assert_eq!(restart(&user_config).between_tracks_sec, 1.0);
+    }
+
+    #[test]
+    fn invalid_pause_range_is_reported_and_saved_once_fixed() {
+        let home = tempdir().expect("tempdir");
+        let path = home.path().join("config.toml");
+        let user_config = UserConfigSource::Custom(path.clone());
+        let (mut settings, _) = GuiSettings::load_initial(&user_config);
+
+        settings.set_pause_default(PauseField::MaxPause, 0.2);
+        let err = settings
+            .persist_pause_defaults(&user_config)
+            .expect_err("max < min");
+        assert!(err.contains("max_pause_sec"), "{err}");
+        assert!(!path.exists());
+
+        settings.set_pause_default(PauseField::MinPause, 0.1);
+        settings
+            .persist_pause_defaults(&user_config)
+            .expect("valid");
+        assert_eq!(restart(&user_config), settings.pause_policy);
+
+        assert!(
+            settings
+                .persist_pause_defaults(&UserConfigSource::Disabled)
                 .is_err()
         );
     }

@@ -139,6 +139,8 @@ Vorrangsreihenfolge (später überschreibt früher):
 3. Projekt-/Ordnerkonfiguration: `.merge-tracks.toml` im Audio-Ordner
 4. CLI-Flags bzw. GUI-Overrides
 
+Im GUI geänderte Pausen-Defaults werden in die Benutzerkonfiguration geschrieben (Issue #40): nur `[pause_policy]`, formaterhaltend und atomar. Werte aus der Ordnerkonfiguration werden dabei nicht übernommen.
+
 Das Standard-Prompt-Template entspricht wörtlich dem Wunsch aus Issue #1 und unterstützt Platzhalter, die vor dem API-Aufruf ersetzt werden:
 
 ```toml
@@ -165,12 +167,12 @@ Pausen-Richtlinien:
 
 [pause_policy]
 # Gesamtpausen inkl. vorhandener Stille (siehe 4.4); eingefügt wird nur der fehlende Rest.
-after_title_sec = 2.0
+after_title_sec = 1.5
 between_sections_sec = 0.9
-between_tracks_sec = 1.5
-before_bonus_sec = 3.0
+between_tracks_sec = 1.0
+before_bonus_sec = 1.5
 min_pause_sec = 0.3
-max_pause_sec = 5.0
+max_pause_sec = 1.5
 
 [metadata_defaults]
 album = ""
