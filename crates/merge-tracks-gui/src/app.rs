@@ -22,11 +22,11 @@ use crate::notifications;
 use crate::review_state::{MetadataField, NewSplitDraft, PreviewKey, PreviewUiState, ReviewState};
 use crate::review_ui::{ReviewSectionWidgets, ReviewViewContext};
 use crate::state::{
-    ApiKeyStatus, DiscoveryPreview, GuiSettings, OperationKind, PlanSummaryView, ProgressState,
-    build_plan_summary, classify_dropped_paths, inspect_selected_directory, read_env_api_key,
-    resolve_analysis_api_key_input, resolve_api_key_status, validate_prompt_live,
+    ApiKeyStatus, DiscoveryPreview, GuiSettings, OperationKind, PauseField, PlanSummaryView,
+    ProgressState, build_plan_summary, classify_dropped_paths, inspect_selected_directory,
+    read_env_api_key, resolve_analysis_api_key_input, resolve_api_key_status, validate_prompt_live,
 };
-use crate::ui_sections::{APP_CSS, GuiSections, LlmViewState, PauseField};
+use crate::ui_sections::{APP_CSS, ConfigViewState, GuiSections, LlmViewState};
 use crate::worker::{
     AnalysisJob, ExportJob, PipelineWorker, PreviewJob, WorkerInput, WorkerOutput,
 };
@@ -248,6 +248,7 @@ pub struct App {
     settings: GuiSettings,
     discovery_preview: Option<DiscoveryPreview>,
     prompt_error: Option<String>,
+    pause_save_error: Option<String>,
     progress: ProgressState,
     active_job_id: Option<u64>,
     next_job_id: u64,
@@ -442,6 +443,7 @@ impl App {
             settings,
             discovery_preview: None,
             prompt_error: None,
+            pause_save_error: None,
             progress: ProgressState::default(),
             active_job_id: None,
             next_job_id: 1,
@@ -585,7 +587,7 @@ impl App {
                 self.prompt_error = validate_prompt_live(&self.settings.prompt_template).err();
             }
             ConfigMsg::PauseChanged(field, value) => self.set_pause_field(field, value),
-            ConfigMsg::ResetPauseDefaults => self.settings.reset_pause_defaults(),
+            ConfigMsg::ResetPauseDefaults => self.reset_pause_fields(),
             _ => {}
         }
     }
@@ -900,11 +902,14 @@ impl App {
     }
 
     fn select_audio_dir(&mut self, dir: PathBuf) {
-        if let Err(err) = self
+        match self
             .settings
             .apply_folder_defaults(&dir, &UserConfigSource::SystemDefault)
         {
-            self.last_error = Some(("Ordner-Konfiguration fehlerhaft".to_owned(), err));
+            Ok(()) => self.pause_save_error = None,
+            Err(err) => {
+                self.last_error = Some(("Ordner-Konfiguration fehlerhaft".to_owned(), err));
+            }
         }
         self.settings.audio_dir = Some(dir);
         self.prompt_error = validate_prompt_live(&self.settings.prompt_template).err();
@@ -945,15 +950,18 @@ impl App {
     }
 
     fn set_pause_field(&mut self, field: PauseField, value: f64) {
-        let policy = &mut self.settings.pause_policy;
-        match field {
-            PauseField::AfterTitle => policy.after_title_sec = value,
-            PauseField::BetweenSections => policy.between_sections_sec = value,
-            PauseField::BetweenTracks => policy.between_tracks_sec = value,
-            PauseField::BeforeBonus => policy.before_bonus_sec = value,
-            PauseField::MinPause => policy.min_pause_sec = value,
-            PauseField::MaxPause => policy.max_pause_sec = value,
-        }
+        self.settings.set_pause_default(field, value);
+        self.pause_save_error = self
+            .settings
+            .persist_pause_defaults(&UserConfigSource::SystemDefault)
+            .err();
+    }
+
+    fn reset_pause_fields(&mut self) {
+        self.pause_save_error = self
+            .settings
+            .reset_pause_defaults(&UserConfigSource::SystemDefault)
+            .err();
     }
 
     fn start_analysis(&mut self) {
@@ -1204,9 +1212,12 @@ impl App {
             &self.syncing,
         );
         self.sections.config.sync(
-            &self.settings,
-            self.prompt_error.as_deref(),
-            busy,
+            &ConfigViewState {
+                settings: &self.settings,
+                prompt_error: self.prompt_error.as_deref(),
+                pause_save_error: self.pause_save_error.as_deref(),
+                busy,
+            },
             &self.syncing,
         );
         self.sections.execution.sync(

@@ -16,6 +16,7 @@ pub mod preview;
 pub mod sanitize;
 pub mod snapper;
 pub mod transcript;
+pub mod user_config;
 
 pub use audio::{
     AudioError, AudioFormatReport, AudioProbe, AudioToolchainInfo, AudioTools, DEFAULT_FFMPEG_BIN,
@@ -88,6 +89,8 @@ pub use transcript::{
     normalize_transcript_text, parse_google_doc_url, parse_transcript, parse_transcript_str,
     strip_prompt_blocks,
 };
+
+pub use user_config::{reset_user_pause_policy, save_user_pause_policy};
 
 /// Anwendungsname für CLI, GUI und Logging.
 pub const APP_NAME: &str = "merge-tracks";

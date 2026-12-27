@@ -1769,6 +1769,13 @@ mod tests {
         plan
     }
 
+    /// Weite Obergrenze: Diese Tests prüfen den Editor-Ablauf, nicht die Pausen-Defaults.
+    fn test_config() -> Config {
+        let mut config = Config::default();
+        config.pause_policy.max_pause_sec = 5.0;
+        config
+    }
+
     fn build_state(plan: MergePlan, dir: &Path, cfg: &Config) -> ValidatedPlanState {
         let ctx = ValidationContext {
             default_output_dir: dir,
@@ -1871,7 +1878,7 @@ mod tests {
     #[test]
     fn revalidate_plan_sanitizes_sorts_and_rejects_invalid_changes() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = Config::default();
+        let cfg = test_config();
         let export_opts = ExportOptions::default();
         let ctx = ValidationContext {
             default_output_dir: dir.path(),
@@ -1946,7 +1953,7 @@ mod tests {
     #[test]
     fn review_session_handles_export_cancel_eof_and_save() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = Config::default();
+        let cfg = test_config();
         let export_opts = ExportOptions::default();
         let plan_save_path = dir.path().join("saved.json");
         let mut editor = ScriptedEditor::new(Vec::new());
@@ -2031,7 +2038,7 @@ mod tests {
     #[test]
     fn quick_edit_modifies_pauses_splits_and_metadata_with_validation() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = Config::default();
+        let cfg = test_config();
         let export_opts = ExportOptions::default();
         let mut editor = ScriptedEditor::new(Vec::new());
 
@@ -2089,7 +2096,7 @@ mod tests {
     #[test]
     fn quick_edit_can_remove_between_pause_and_internal_split() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = Config::default();
+        let cfg = test_config();
         let export_opts = ExportOptions::default();
         let mut editor = ScriptedEditor::new(Vec::new());
 
@@ -2124,7 +2131,7 @@ mod tests {
     #[test]
     fn editor_workflow_retries_after_syntax_error_and_keeps_same_tempfile() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = Config::default();
+        let cfg = test_config();
         let export_opts = ExportOptions::default();
 
         let mut editor = ScriptedEditor::new(vec![
@@ -2178,7 +2185,7 @@ mod tests {
         editor: &mut ScriptedEditor,
     ) -> (ReviewDecision, String) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = Config::default();
+        let cfg = test_config();
         let export_opts = ExportOptions::default();
         let mut reader = Cursor::new(input_bytes);
         let mut writer = Vec::new();

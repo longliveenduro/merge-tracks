@@ -1740,7 +1740,7 @@ mod tests {
 
         let res = apply_to_merge_plan(&mut plan, &proposals, &cfg).expect("apply");
         assert_eq!(plan.internal_splits.len(), 2);
-        assert!(approx_eq(plan.between_track_pauses[0].duration_sec, 5.0));
+        assert!(approx_eq(plan.between_track_pauses[0].duration_sec, 1.5));
         assert!(
             res.warnings
                 .iter()
@@ -1873,7 +1873,12 @@ mod tests {
             SplitProposal::new(1, 90.0, 0.9),
         ];
 
-        let result = snap_proposals(&tracks, &proposals, &SnapperConfig::default()).expect("snap");
+        // Obergrenze bewusst weit: Hier zählt nur die Gesamtpausen-Rechnung, nicht das Begrenzen.
+        let cfg = SnapperConfig {
+            max_pause_sec: 5.0,
+            ..SnapperConfig::default()
+        };
+        let result = snap_proposals(&tracks, &proposals, &cfg).expect("snap");
 
         let inserted: Vec<f64> = result.splits.iter().map(|s| s.pause_duration_sec).collect();
         assert_eq!(inserted, vec![0.56, 1.39, 0.0, 0.0, 0.9]);

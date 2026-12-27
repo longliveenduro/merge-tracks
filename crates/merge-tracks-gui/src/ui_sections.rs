@@ -17,9 +17,12 @@ use crate::app::{
     ActionMsg, App, AppMsg, ConfigMsg, DialogMsg, InputMsg, JobAction, NoticeMsg, SourceMsg,
 };
 use crate::state::{
-    ApiKeyStatus, DiscoveryPreview, GuiSettings, PlanSummaryView, ProgressState,
+    ApiKeyStatus, DiscoveryPreview, GuiSettings, PauseField, PlanSummaryView, ProgressState,
     format_api_key_status_subtitle,
 };
+
+const PAUSE_SUBTITLE: &str =
+    "Gesamtpausen inkl. vorhandener Stille: Titel, Abschnitte, Tracks, Bonus, Min/Max";
 
 /// Globales, Libadwaita-Theme-kompatibles CSS für Drop-Zone und Fehlerkarte.
 pub const APP_CSS: &str = r#"
@@ -87,23 +90,6 @@ pub const APP_CSS: &str = r#"
     background-color: alpha(@card_bg_color, 0.7);
 }
 "#;
-
-/// Auswahl eines der sechs Pausen-Default-Felder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PauseField {
-    /// Pause nach Buchtitel / Kapitelansage.
-    AfterTitle,
-    /// Pause zwischen inhaltlichen Abschnitten.
-    BetweenSections,
-    /// Standardpause zwischen zwei MP3-Tracks.
-    BetweenTracks,
-    /// Pause vor einem Bonus-Abschnitt.
-    BeforeBonus,
-    /// Untere Grenze für erzeugte Pausen.
-    MinPause,
-    /// Obere Grenze für erzeugte Pausen.
-    MaxPause,
-}
 
 /// Gebündelte Widget-Handles für alle vier Hauptsektionen.
 #[derive(Debug)]
@@ -221,6 +207,19 @@ impl InputSectionWidgets {
     }
 }
 
+/// Anzeigestatus für die Sektion „Prompt & Pausen-Defaults“.
+#[derive(Debug)]
+pub struct ConfigViewState<'a> {
+    /// Formularzustand mit Prompt-Template und Pausenwerten.
+    pub settings: &'a GuiSettings,
+    /// Fehler der Live-Validierung des Prompt-Templates.
+    pub prompt_error: Option<&'a str>,
+    /// Grund, warum die Pausen-Defaults nicht gespeichert werden konnten.
+    pub pause_save_error: Option<&'a str>,
+    /// `true`, während Analyse oder Export laufen.
+    pub busy: bool,
+}
+
 /// Anzeigestatus für die Gemini-API-Sektion.
 #[derive(Debug)]
 pub struct LlmViewState<'a> {
@@ -314,18 +313,14 @@ pub struct ConfigSectionWidgets {
     pub group: adw::PreferencesGroup,
     prompt_buffer: gtk::TextBuffer,
     prompt_status_label: gtk::Label,
+    pause_expander: adw::ExpanderRow,
     pause_rows: [adw::SpinRow; 6],
 }
 
 impl ConfigSectionWidgets {
     /// Synchronisiert Prompt-Editor, Validierungsstatus und alle sechs Pausen-SpinRows.
-    pub fn sync(
-        &self,
-        settings: &GuiSettings,
-        prompt_error: Option<&str>,
-        busy: bool,
-        syncing: &Rc<Cell<bool>>,
-    ) {
+    pub fn sync(&self, view: &ConfigViewState<'_>, syncing: &Rc<Cell<bool>>) {
+        let settings = view.settings;
         with_sync_guard(syncing, || {
             let current = read_buffer_text(&self.prompt_buffer);
             if current != settings.prompt_template {
@@ -338,7 +333,12 @@ impl ConfigSectionWidgets {
                 }
             }
         });
-        match prompt_error {
+        let pause_subtitle = view.pause_save_error.map_or_else(
+            || PAUSE_SUBTITLE.to_owned(),
+            |err| format!("⚠ Nicht gespeichert: {err}"),
+        );
+        self.pause_expander.set_subtitle(&pause_subtitle);
+        match view.prompt_error {
             Some(err) => {
                 self.prompt_status_label.set_label(err);
                 self.prompt_status_label.add_css_class("warning-badge");
@@ -350,7 +350,7 @@ impl ConfigSectionWidgets {
                 self.prompt_status_label.remove_css_class("warning-badge");
             }
         }
-        self.group.set_sensitive(!busy);
+        self.group.set_sensitive(!view.busy);
     }
 }
 
@@ -646,6 +646,7 @@ fn build_config_section(
         group,
         prompt_buffer,
         prompt_status_label,
+        pause_expander,
         pause_rows,
     }
 }
@@ -714,9 +715,7 @@ fn build_pause_expander(
 ) -> (adw::ExpanderRow, [adw::SpinRow; 6]) {
     let expander = adw::ExpanderRow::builder()
         .title("Pausen-Defaults (Sekunden)")
-        .subtitle(
-            "Gesamtpausen inkl. vorhandener Stille: Titel, Abschnitte, Tracks, Bonus, Min/Max",
-        )
+        .subtitle(PAUSE_SUBTITLE)
         .use_markup(false)
         .build();
     let rows = [
