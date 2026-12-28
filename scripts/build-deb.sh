@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-APP_ID="io.github.longliveenduro.MergeTracks"
+APP_ID="io.github.longliveenduro.mergetracks"
 
 cd "${REPO_ROOT}"
 

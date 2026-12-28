@@ -12,10 +12,10 @@ Dieses Dokument beschreibt das Paketierungs-Konzept von **merge-tracks** für **
 |---|---|
 | `/usr/bin/merge-tracks` | CLI (`merge-tracks-cli`) inkl. `api-key`-Subcommand |
 | `/usr/bin/merge-tracks-gui` | Native GTK4/Libadwaita/Relm4-Wayland-GUI |
-| `/usr/share/applications/io.github.longliveenduro.MergeTracks.desktop` | GNOME-Starter, Dock-Zuordnung (`StartupWMClass`) & Benachrichtigungskennung |
-| `/usr/share/metainfo/io.github.longliveenduro.MergeTracks.metainfo.xml` | AppStream-Metadaten (inkl. `desktop-application`, Lizenz, Branding & Release) |
-| `/usr/share/icons/hicolor/scalable/apps/io.github.longliveenduro.MergeTracks.svg` | Skalierbares App-Icon (GNOME HIG) |
-| `/usr/share/icons/hicolor/symbolic/apps/io.github.longliveenduro.MergeTracks-symbolic.svg` | Monochromes Symbolic-Icon (Benachrichtigungen / Hochkontrast) |
+| `/usr/share/applications/io.github.longliveenduro.mergetracks.desktop` | GNOME-Starter, Dock-Zuordnung (`StartupWMClass`) & Benachrichtigungskennung |
+| `/usr/share/metainfo/io.github.longliveenduro.mergetracks.metainfo.xml` | AppStream-Metadaten (inkl. `desktop-application`, Lizenz, Branding, Screenshots, `<replaces>` & Release) |
+| `/usr/share/icons/hicolor/scalable/apps/io.github.longliveenduro.mergetracks.svg` | Skalierbares App-Icon (GNOME HIG) |
+| `/usr/share/icons/hicolor/symbolic/apps/io.github.longliveenduro.mergetracks-symbolic.svg` | Monochromes Symbolic-Icon (Benachrichtigungen / Hochkontrast) |
 | `/usr/share/doc/merge-tracks/Readme.md` | Nutzerdokumentation |
 | `/usr/share/doc/merge-tracks/PACKAGING.md` | Paketierungs-Dokumentation |
 

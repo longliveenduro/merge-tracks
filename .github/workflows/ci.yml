@@ -181,10 +181,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends desktop-file-utils appstream libgtk-4-dev libadwaita-1-dev pkg-config
 
       - name: .desktop-Datei validieren
-        run: desktop-file-validate data/io.github.longliveenduro.MergeTracks.desktop
+        run: desktop-file-validate data/io.github.longliveenduro.mergetracks.desktop
 
       - name: AppStream-Metadaten validieren
-        run: appstreamcli validate --pedantic --strict --no-net data/io.github.longliveenduro.MergeTracks.metainfo.xml
+        run: appstreamcli validate --pedantic --strict --no-net data/io.github.longliveenduro.mergetracks.metainfo.xml
 
       - name: cargo-deb installieren
         uses: taiki-e/install-action@cargo-deb
@@ -212,10 +212,10 @@ jobs:
           for expected in \
             "./usr/bin/merge-tracks" \
             "./usr/bin/merge-tracks-gui" \
-            "./usr/share/applications/io.github.longliveenduro.MergeTracks.desktop" \
-            "./usr/share/metainfo/io.github.longliveenduro.MergeTracks.metainfo.xml" \
-            "./usr/share/icons/hicolor/scalable/apps/io.github.longliveenduro.MergeTracks.svg" \
-            "./usr/share/icons/hicolor/symbolic/apps/io.github.longliveenduro.MergeTracks-symbolic.svg"; do
+            "./usr/share/applications/io.github.longliveenduro.mergetracks.desktop" \
+            "./usr/share/metainfo/io.github.longliveenduro.mergetracks.metainfo.xml" \
+            "./usr/share/icons/hicolor/scalable/apps/io.github.longliveenduro.mergetracks.svg" \
+            "./usr/share/icons/hicolor/symbolic/apps/io.github.longliveenduro.mergetracks-symbolic.svg"; do
             echo "${CONTENTS}" | grep -qF "${expected}" || { echo "Fehlend im .deb-Inhalt: ${expected}"; exit 1; }
           done
           TMP_DIR="$(mktemp -d)"

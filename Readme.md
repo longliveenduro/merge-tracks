@@ -2,7 +2,7 @@
 
 **merge-tracks** ist ein in Rust entwickeltes Werkzeug für **Ubuntu 26.04 LTS (64-bit, Wayland)**, mit dem einzelne Hörbuch-MP3-Dateien (`track{i}.mp3`) automatisiert und kontextsensibel zu einem fertigen Kapitel-Track zusammengeführt werden – inklusive natürlicher Pausen **zwischen und innerhalb** der MP3-Dateien, eingebettetem Cover-Art und vollständigen ID3v2.3-Metadaten.
 
-> **Projektstatus:** Milestones **M1** (T1–T3: [Issue #3](https://github.com/longliveenduro/merge-tracks/issues/3), [Issue #4](https://github.com/longliveenduro/merge-tracks/issues/4), [Issue #5](https://github.com/longliveenduro/merge-tracks/issues/5)), **M2** (T4–T6: [Issue #6](https://github.com/longliveenduro/merge-tracks/issues/6), [Issue #7](https://github.com/longliveenduro/merge-tracks/issues/7), [Issue #8](https://github.com/longliveenduro/merge-tracks/issues/8)), **M3** (T7–T8: [Issue #9](https://github.com/longliveenduro/merge-tracks/issues/9), [Issue #10](https://github.com/longliveenduro/merge-tracks/issues/10)) und **M4** (T9–T10: [Issue #11](https://github.com/longliveenduro/merge-tracks/issues/11), [Issue #12](https://github.com/longliveenduro/merge-tracks/issues/12) – End-to-End-Pipeline, `--dry-run`, `--auto`, interaktiver Review- & Editier-Modus, Plan-Import/Export) sind abgeschlossen. In Milestone **M5** sind das native Wayland-GUI-Grundgerüst mit GTK4, Libadwaita und Relm4 ([Issue #13](https://github.com/longliveenduro/merge-tracks/issues/13) / T11), die sichere API-Key-Speicherung im System-Keyring ([Issue #31](https://github.com/longliveenduro/merge-tracks/issues/31)), der interaktive GUI-Review-Editor mit Pausen-/Metadaten-Bearbeitung und `±3 s`-Audio-Vorschau ([Issue #14](https://github.com/longliveenduro/merge-tracks/issues/14) / T12) sowie die Ubuntu-26.04-Desktop-Integration, Benachrichtigungen und `.deb`-Paketierung ([Issue #15](https://github.com/longliveenduro/merge-tracks/issues/15) / T13) umgesetzt. Als Nächstes folgt die optionale Backend-Erweiterung ([Issue #16](https://github.com/longliveenduro/merge-tracks/issues/16) / T14).
+> **Projektstatus:** Milestones **M1** (T1–T3: [Issue #3](https://github.com/longliveenduro/merge-tracks/issues/3), [Issue #4](https://github.com/longliveenduro/merge-tracks/issues/4), [Issue #5](https://github.com/longliveenduro/merge-tracks/issues/5)), **M2** (T4–T6: [Issue #6](https://github.com/longliveenduro/merge-tracks/issues/6), [Issue #7](https://github.com/longliveenduro/merge-tracks/issues/7), [Issue #8](https://github.com/longliveenduro/merge-tracks/issues/8)), **M3** (T7–T8: [Issue #9](https://github.com/longliveenduro/merge-tracks/issues/9), [Issue #10](https://github.com/longliveenduro/merge-tracks/issues/10)) und **M4** (T9–T10: [Issue #11](https://github.com/longliveenduro/merge-tracks/issues/11), [Issue #12](https://github.com/longliveenduro/merge-tracks/issues/12) – End-to-End-Pipeline, `--dry-run`, `--auto`, interaktiver Review- & Editier-Modus, Plan-Import/Export) sind abgeschlossen. In Milestone **M5** sind das native Wayland-GUI-Grundgerüst mit GTK4, Libadwaita und Relm4 ([Issue #13](https://github.com/longliveenduro/merge-tracks/issues/13) / T11), die sichere API-Key-Speicherung im System-Keyring ([Issue #31](https://github.com/longliveenduro/merge-tracks/issues/31)), der interaktive GUI-Review-Editor mit Pausen-/Metadaten-Bearbeitung und `±3 s`-Audio-Vorschau ([Issue #14](https://github.com/longliveenduro/merge-tracks/issues/14) / T12) sowie die Ubuntu-26.04-Desktop-Integration, Benachrichtigungen und `.deb`-Paketierung ([Issue #15](https://github.com/longliveenduro/merge-tracks/issues/15) / T13) samt AppStream-Screenshots und GNOME-Software-Feinschliff ([Issue #38](https://github.com/longliveenduro/merge-tracks/issues/38)) umgesetzt. Als Nächstes folgen der automatisierte Release-Workflow ([Issue #39](https://github.com/longliveenduro/merge-tracks/issues/39)) bzw. die optionale Backend-Erweiterung ([Issue #16](https://github.com/longliveenduro/merge-tracks/issues/16) / T14).
 
 ## Kernfunktionen (geplant)
 
@@ -64,6 +64,13 @@ sudo apt install ./target/debian/merge-tracks_0.1.0-1_amd64.deb
 ```
 
 Danach steht **merge-tracks** mit eigenem App-Icon direkt im GNOME-Anwendungsstarter und Dock unter Ubuntu 26.04 Wayland zur Verfügung; API-Schlüssel werden über den GNOME Keyring (`oo7` / Freedesktop Secret Service, Fallback `GEMINI_API_KEY`) verwaltet.
+
+## Visuelle Vorschau (Ubuntu 26.04 Wayland)
+
+| Tab „Vorbereitung“ | Tab „Review & Export“ |
+|---|---|
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/setup-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/setup-light.png"><img alt="Tab Vorbereitung mit Audio-Ordner, Transcript und API-Key-Status" src="docs/screenshots/setup-light.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/review-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/review-light.png"><img alt="Tab Review &amp; Export mit Pausen, Warnungs-Badge und Vorschau" src="docs/screenshots/review-light.png"></picture> |
+| Drop-Zone, Ordner-Vorschau, Transcript, Cover, Zielpfad und API-Key-Status | MergePlan-Übersicht, Warnungs-Badge, externe Pausen (`Original → Gesamt`) und Audio-Vorschau |
 
 ## GUI-Nutzung (Ubuntu 26.04 Wayland)
 
@@ -131,8 +138,8 @@ lizard -l rust -C 8 crates/
 cargo llvm-cov --package merge-tracks-core
 
 # Desktop-Metadaten & Packaging prüfen
-desktop-file-validate data/io.github.longliveenduro.MergeTracks.desktop
-appstreamcli validate --pedantic --strict --no-net data/io.github.longliveenduro.MergeTracks.metainfo.xml
+desktop-file-validate data/io.github.longliveenduro.mergetracks.desktop
+appstreamcli validate --pedantic --strict --no-net data/io.github.longliveenduro.mergetracks.metainfo.xml
 ./scripts/build-deb.sh
 
 # Headless-Prüfung nur für Core & CLI (ohne libgtk-4-dev / libadwaita-1-dev)
