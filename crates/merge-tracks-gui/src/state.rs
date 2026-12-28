@@ -25,6 +25,8 @@ use merge_tracks_core::{
 
 pub use merge_tracks_core::read_env_api_key;
 
+use crate::input_memory::output_folder;
+
 const REDACTED_MARKER: &str = "[REDACTED]";
 const COVER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg"];
 const TRANSCRIPT_EXTENSIONS: &[&str] = &["txt", "md"];
@@ -277,6 +279,25 @@ impl GuiSettings {
         self.pause_policy = config.pause_policy;
         self.llm_model = config.llm.model;
         Ok(())
+    }
+
+    /// Wechselt den Audio-Ordner, lädt dessen Ordner-Defaults und reduziert eine
+    /// zuvor gewählte Zieldatei auf ihren Ordner (bzw. „automatisch“ im Audio-Ordner).
+    pub fn select_audio_dir(
+        &mut self,
+        dir: PathBuf,
+        user_config: &UserConfigSource,
+    ) -> Result<(), String> {
+        let folder_result = self.apply_folder_defaults(&dir, user_config);
+        if self.audio_dir.as_deref() != Some(dir.as_path()) {
+            self.output_override = self
+                .output_override
+                .as_deref()
+                .and_then(|target| output_folder(target, self.audio_dir.as_deref()))
+                .filter(|folder| folder.as_path() != dir.as_path());
+        }
+        self.audio_dir = Some(dir);
+        folder_result
     }
 
     /// Setzt das Prompt-Template auf den Standard aus `merge-tracks-core` zurück.
@@ -1508,5 +1529,129 @@ mod tests {
         ));
         assert!(title.contains("LLM-Analyse"));
         assert!(detail.contains("API-Key"));
+    }
+
+    fn review_for_chapter(
+        settings: &GuiSettings,
+        filename: &str,
+    ) -> crate::review_state::ReviewState {
+        let (_, req) = settings
+            .build_analyze_request(UserConfigSource::Disabled)
+            .expect("analyze request");
+        let mut outcome = sample_outcome(Confidence::High);
+        outcome.plan.metadata.output_filename = filename.to_owned();
+        outcome.output_path = merge_tracks_core::resolve_output_path(
+            &req.audio_dir,
+            req.output_override.as_deref(),
+            &outcome.plan,
+        )
+        .expect("resolve output path");
+        crate::review_state::ReviewState::from_analysis(outcome, req.audio_dir, settings.overwrite)
+    }
+
+    #[test]
+    fn select_audio_dir_reduces_output_file_and_lets_next_analysis_name_the_file() {
+        let root = tempdir().expect("tempdir");
+        let ch58 = root.path().join("Kapitel 58");
+        let ch59 = root.path().join("Kapitel 59");
+        let target = root.path().join("fertig");
+        for dir in [&ch58, &ch59, &target] {
+            fs::create_dir(dir).expect("create dir");
+        }
+        let ch58_track = ch58.join("track1.mp3");
+        fs::write(&ch58_track, "a").expect("track");
+
+        let (mut settings, _) = GuiSettings::load_initial(&UserConfigSource::Disabled);
+        settings
+            .select_audio_dir(ch58.clone(), &UserConfigSource::Disabled)
+            .expect("select ch58");
+        settings.output_override = Some(ch58.join("Kapitel 58.mp3"));
+
+        settings
+            .select_audio_dir(ch59.clone(), &UserConfigSource::Disabled)
+            .expect("select ch59");
+        assert_eq!(settings.audio_dir.as_deref(), Some(ch59.as_path()));
+        assert_eq!(settings.output_override, None);
+        let review = review_for_chapter(&settings, "Buch - Kapitel 59.mp3");
+        assert_eq!(review.default_output_dir, ch59);
+        assert_eq!(review.output_filename_input, "Buch - Kapitel 59.mp3");
+        assert_eq!(
+            review.resolved_output_path,
+            Some(ch59.join("Buch - Kapitel 59.mp3"))
+        );
+
+        settings.output_override = Some(target.join("Kapitel 59.mp3"));
+        let dropped_dir = classify_dropped_paths(&[ch58_track])
+            .audio_dir
+            .expect("dropped track dir");
+        settings
+            .select_audio_dir(dropped_dir, &UserConfigSource::Disabled)
+            .expect("drop ch58 track");
+        assert_eq!(settings.output_override.as_deref(), Some(target.as_path()));
+        let review = review_for_chapter(&settings, "Buch - Kapitel 58.mp3");
+        assert_eq!(review.default_output_dir, target);
+        assert_eq!(review.output_filename_input, "Buch - Kapitel 58.mp3");
+        assert_eq!(
+            review.resolved_output_path,
+            Some(target.join("Buch - Kapitel 58.mp3"))
+        );
+
+        let dropped_folder = classify_dropped_paths(std::slice::from_ref(&ch59))
+            .audio_dir
+            .expect("dropped folder");
+        settings
+            .select_audio_dir(dropped_folder, &UserConfigSource::Disabled)
+            .expect("drop ch59 folder");
+        assert_eq!(settings.audio_dir.as_deref(), Some(ch59.as_path()));
+        assert_eq!(settings.output_override.as_deref(), Some(target.as_path()));
+    }
+
+    #[test]
+    fn select_audio_dir_handles_same_folder_new_folder_target_and_broken_config() {
+        let root = tempdir().expect("tempdir");
+        let ch58 = root.path().join("Kapitel 58");
+        let ch59 = root.path().join("Kapitel 59");
+        let target = root.path().join("fertig");
+        for dir in [&ch58, &ch59, &target] {
+            fs::create_dir(dir).expect("create dir");
+        }
+
+        let (mut settings, _) = GuiSettings::load_initial(&UserConfigSource::Disabled);
+        settings
+            .select_audio_dir(ch58.clone(), &UserConfigSource::Disabled)
+            .expect("select ch58");
+
+        let custom_in_ch58 = ch58.join("custom.mp3");
+        settings.output_override = Some(custom_in_ch58.clone());
+        settings
+            .select_audio_dir(ch58.clone(), &UserConfigSource::Disabled)
+            .expect("reselect ch58");
+        assert_eq!(settings.output_override.as_ref(), Some(&custom_in_ch58));
+
+        let custom_in_target = target.join("custom.mp3");
+        settings.output_override = Some(custom_in_target.clone());
+        settings
+            .select_audio_dir(ch58.clone(), &UserConfigSource::Disabled)
+            .expect("reselect ch58 with external target");
+        assert_eq!(settings.output_override.as_ref(), Some(&custom_in_target));
+
+        settings.output_override = Some(ch59.join("alt.mp3"));
+        settings
+            .select_audio_dir(ch59.clone(), &UserConfigSource::Disabled)
+            .expect("switch to ch59 with file inside ch59");
+        assert_eq!(settings.output_override, None);
+
+        settings
+            .select_audio_dir(ch58, &UserConfigSource::Disabled)
+            .expect("back to ch58");
+        settings.output_override = Some(ch59.clone());
+        fs::write(ch59.join(".merge-tracks.toml"), "[pause_policy\n").expect("broken config");
+        assert!(
+            settings
+                .select_audio_dir(ch59.clone(), &UserConfigSource::Disabled)
+                .is_err()
+        );
+        assert_eq!(settings.audio_dir.as_deref(), Some(ch59.as_path()));
+        assert_eq!(settings.output_override, None);
     }
 }

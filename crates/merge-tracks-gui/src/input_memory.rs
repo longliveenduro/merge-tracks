@@ -154,11 +154,10 @@ fn fill_settings(
     report: &mut RestoreReport,
 ) {
     let audio_dir = report.keep_existing("Audio-Ordner", stored.audio_dir.as_deref(), Path::is_dir);
-    if let Some(dir) = audio_dir {
-        if let Err(err) = settings.apply_folder_defaults(&dir, user_config) {
-            report.problem = Some(("Ordner-Konfiguration fehlerhaft".to_owned(), err));
-        }
-        settings.audio_dir = Some(dir);
+    if let Some(dir) = audio_dir
+        && let Err(err) = settings.select_audio_dir(dir, user_config)
+    {
+        report.problem = Some(("Ordner-Konfiguration fehlerhaft".to_owned(), err));
     }
     settings
         .transcript_source
@@ -171,7 +170,7 @@ fn fill_settings(
 
 /// Nur der Ordner wird gemerkt, denn ein Dateiname gehört zu genau einem Kapitel.
 /// Liegt er im Audio-Ordner selbst, bleibt es bei „automatisch“.
-fn output_folder(target: &Path, audio_dir: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn output_folder(target: &Path, audio_dir: Option<&Path>) -> Option<PathBuf> {
     let folder = if target.is_dir() {
         target
     } else {
@@ -333,5 +332,52 @@ mod tests {
         let (_, restored, report) = fx.start();
         assert_eq!(restored.audio_dir.as_ref(), Some(&fx.chapter));
         assert!(report.problem.expect("problem").0.contains("Ordner"));
+    }
+
+    #[test]
+    fn switching_audio_dir_keeps_input_memory_in_sync() {
+        let fx = Fixture::new();
+        let ch59 = fx.root.path().join("Kapitel 59");
+        fs::create_dir(&ch59).expect("ch59");
+        let (mut memory, mut settings, _) = fx.start();
+
+        settings
+            .select_audio_dir(fx.chapter.clone(), &UserConfigSource::Disabled)
+            .expect("select ch58");
+        settings.output_override = Some(fx.chapter.join("Kapitel 58.mp3"));
+        memory.remember(&settings).expect("remember ch58");
+
+        settings
+            .select_audio_dir(ch59, &UserConfigSource::Disabled)
+            .expect("select ch59");
+        memory.remember(&settings).expect("remember ch59");
+        assert_eq!(settings.output_override, None);
+        assert_eq!(
+            load_last_inputs(&fx.state_file()).expect("load").output_dir,
+            None
+        );
+
+        settings.output_override = Some(fx.target.join("Kapitel 59.mp3"));
+        memory.remember(&settings).expect("remember target file");
+
+        settings
+            .select_audio_dir(fx.chapter.clone(), &UserConfigSource::Disabled)
+            .expect("back to ch58");
+        memory.remember(&settings).expect("remember target folder");
+        assert_eq!(settings.output_override.as_ref(), Some(&fx.target));
+        assert_eq!(
+            load_last_inputs(&fx.state_file()).expect("load").output_dir,
+            Some(fx.target.clone())
+        );
+
+        settings
+            .select_audio_dir(fx.target.clone(), &UserConfigSource::Disabled)
+            .expect("select target as audio dir");
+        memory.remember(&settings).expect("remember cleared target");
+        assert_eq!(settings.output_override, None);
+        assert_eq!(
+            load_last_inputs(&fx.state_file()).expect("load").output_dir,
+            None
+        );
     }
 }
