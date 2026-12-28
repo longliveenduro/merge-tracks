@@ -79,7 +79,7 @@ DEB_FILE="$(ls -1t target/debian/merge-tracks_*.deb | head -n 1)"
 ### Systemweit über `.deb` (empfohlen)
 
 ```bash
-sudo apt install ./target/debian/merge-tracks_0.2.0-1_amd64.deb
+sudo apt install ./target/debian/merge-tracks_0.2.1-1_amd64.deb
 ```
 
 Deinstallation:
@@ -139,7 +139,7 @@ git push origin v0.2.0
 
 ```bash
 sha256sum -c merge-tracks_<version>-1_amd64.deb.sha256
-# Optional (benötigt GitHub CLI "gh"): kryptografische Build-Herkunft prüfen (ab Releases nach v0.2.0)
+# Optional (benötigt GitHub CLI "gh"): kryptografische Build-Herkunft prüfen (ab v0.2.1)
 gh attestation verify merge-tracks_<version>-1_amd64.deb -R longliveenduro/merge-tracks
 sudo apt install ./merge-tracks_<version>-1_amd64.deb
 ```
