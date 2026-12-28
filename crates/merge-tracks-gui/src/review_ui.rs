@@ -22,7 +22,10 @@ use crate::review_state::{
     BetweenPauseRowView, InternalSplitRowView, MetadataField, NewSplitDraft, PreviewKey,
     PreviewUiState, ReviewState,
 };
-use crate::ui_sections::{escape_markup_text, read_buffer_text, with_sync_guard};
+use crate::ui_sections::{
+    build_plain_action_row, build_plain_expander_row, escape_markup_text, read_buffer_text,
+    with_sync_guard,
+};
 
 /// Bündelt den aktuellen Anzeigestatus für [`ReviewSectionWidgets::sync`].
 #[derive(Debug)]
@@ -676,10 +679,7 @@ fn build_preview_bar(sender: &ComponentSender<App>, parent: &gtk::Box) -> Previe
 
 fn build_tracks_group(parent: &gtk::Box) -> TracksWidgets {
     let group = build_group("Tracks");
-    let expander = adw::ExpanderRow::builder()
-        .title("Eingabe-Tracks")
-        .use_markup(false)
-        .build();
+    let expander = build_plain_expander_row("Eingabe-Tracks", None);
     group.add(&expander);
     parent.append(&group);
     TracksWidgets {
@@ -703,11 +703,7 @@ fn build_track_row(track: &TrackInfo) -> adw::ActionRow {
         track.channel_layout,
         track.silence_intervals.len()
     );
-    adw::ActionRow::builder()
-        .title(title)
-        .subtitle(subtitle)
-        .use_markup(false)
-        .build()
+    build_plain_action_row(&title, Some(&subtitle))
 }
 
 fn build_between_pauses_group(parent: &gtk::Box) -> BetweenPausesWidgets {
@@ -901,11 +897,10 @@ fn build_splits_group(sender: &ComponentSender<App>, parent: &gtk::Box) -> Split
 }
 
 fn build_add_split_expander(sender: &ComponentSender<App>) -> AddSplitForm {
-    let expander = adw::ExpanderRow::builder()
-        .title("Neuen internen Schnittpunkt hinzufügen")
-        .subtitle("Beliebigen Zeitpunkt ergänzen und optional auf ein Stille-Tal einrasten")
-        .use_markup(false)
-        .build();
+    let expander = build_plain_expander_row(
+        "Neuen internen Schnittpunkt hinzufügen",
+        Some("Beliebigen Zeitpunkt ergänzen und optional auf ein Stille-Tal einrasten"),
+    );
     let track_indices = Rc::new(RefCell::new(Vec::new()));
     let dropdown = gtk::DropDown::from_strings(&[]);
     let ts_spin = gtk::SpinButton::with_range(0.05, 36000.0, 0.1);
@@ -1469,10 +1464,8 @@ fn build_entry_row(
     syncing: &Rc<Cell<bool>>,
     on_change: impl Fn(String) + 'static,
 ) -> adw::EntryRow {
-    let entry = adw::EntryRow::builder()
-        .title(title)
-        .use_markup(false)
-        .build();
+    let entry = adw::EntryRow::builder().use_markup(false).build();
+    entry.set_title(title);
     let guard = Rc::clone(syncing);
     entry.connect_changed(move |row| {
         if !guard.get() {
@@ -1506,11 +1499,10 @@ fn build_ffmpeg_group(parent: &gtk::Box) -> (gtk::TextBuffer, gtk::Label) {
         .min_content_height(180)
         .child(&view)
         .build();
-    let expander = adw::ExpanderRow::builder()
-        .title("Generierter FFmpeg-Befehl (live)")
-        .subtitle("Aktualisiert sich bei jeder Änderung automatisch")
-        .use_markup(false)
-        .build();
+    let expander = build_plain_expander_row(
+        "Generierter FFmpeg-Befehl (live)",
+        Some("Aktualisiert sich bei jeder Änderung automatisch"),
+    );
     expander.add_row(&scroller);
     group.add(&warnings_label);
     group.add(&expander);

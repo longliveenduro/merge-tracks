@@ -451,11 +451,8 @@ fn build_input_section(
         || AppMsg::Dialog(DialogMsg::Folder),
     );
     let discovery_icon = gtk::Image::from_icon_name("dialog-information-symbolic");
-    let discovery_row = adw::ActionRow::builder()
-        .title("Ordner-Vorschau")
-        .use_markup(false)
-        .visible(false)
-        .build();
+    let discovery_row = build_plain_action_row("Ordner-Vorschau", None);
+    discovery_row.set_visible(false);
     discovery_row.add_prefix(&discovery_icon);
     let transcript_entry = build_transcript_row(sender, syncing);
     let (cover_row, cover_clear_btn) = build_clearable_path_row(
@@ -524,10 +521,8 @@ fn build_drop_zone() -> gtk::Box {
 }
 
 fn build_transcript_row(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) -> adw::EntryRow {
-    let entry = adw::EntryRow::builder()
-        .title("Transcript (Google-Doc-URL oder lokaler Pfad)")
-        .use_markup(false)
-        .build();
+    let entry = adw::EntryRow::builder().use_markup(false).build();
+    entry.set_title("Transcript (Google-Doc-URL oder lokaler Pfad)");
     let open_btn = suffix_button("Datei wählen…", sender.clone(), || {
         AppMsg::Dialog(DialogMsg::Transcript)
     });
@@ -550,11 +545,9 @@ fn build_transcript_row(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>)
 }
 
 fn build_overwrite_row(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) -> adw::SwitchRow {
-    let row = adw::SwitchRow::builder()
-        .title("Bestehende Zieldatei überschreiben")
-        .subtitle("Entspricht dem CLI-Flag --overwrite")
-        .use_markup(false)
-        .build();
+    let row = adw::SwitchRow::builder().use_markup(false).build();
+    row.set_title("Bestehende Zieldatei überschreiben");
+    row.set_subtitle("Entspricht dem CLI-Flag --overwrite");
     let tx = sender.clone();
     let guard = Rc::clone(syncing);
     row.connect_active_notify(move |switch| {
@@ -570,11 +563,10 @@ fn build_overwrite_row(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) 
 fn build_llm_section(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) -> LlmSectionWidgets {
     let group = build_preferences_group("Gemini API");
     let status_icon = gtk::Image::from_icon_name("dialog-information-symbolic");
-    let status_row = adw::ActionRow::builder()
-        .title("API-Key-Status")
-        .subtitle(ApiKeyStatus::CheckingKeyring.label())
-        .use_markup(false)
-        .build();
+    let status_row = build_plain_action_row(
+        "API-Key-Status",
+        Some(ApiKeyStatus::CheckingKeyring.label()),
+    );
     status_row.add_prefix(&status_icon);
     let delete_keyring_btn = suffix_button("Aus Keyring löschen", sender.clone(), || {
         AppMsg::Input(InputMsg::Config(ConfigMsg::DeleteApiKeyFromKeyring))
@@ -586,10 +578,8 @@ fn build_llm_section(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) ->
     delete_keyring_btn.set_visible(false);
     status_row.add_suffix(&delete_keyring_btn);
 
-    let session_key_entry = adw::PasswordEntryRow::builder()
-        .title("API-Key (Sitzung im RAM oder im Keyring speichern)")
-        .use_markup(false)
-        .build();
+    let session_key_entry = adw::PasswordEntryRow::builder().use_markup(false).build();
+    session_key_entry.set_title("API-Key (Sitzung im RAM oder im Keyring speichern)");
     let save_keyring_btn = suffix_button("Im Keyring speichern", sender.clone(), || {
         AppMsg::Input(InputMsg::Config(ConfigMsg::SaveApiKeyToKeyring))
     });
@@ -604,10 +594,8 @@ fn build_llm_section(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) ->
             )));
         }
     });
-    let model_entry = adw::EntryRow::builder()
-        .title("Gemini-Modell")
-        .use_markup(false)
-        .build();
+    let model_entry = adw::EntryRow::builder().use_markup(false).build();
+    model_entry.set_title("Gemini-Modell");
     let model_tx = sender.clone();
     let guard = Rc::clone(syncing);
     model_entry.connect_changed(move |row| {
@@ -655,11 +643,10 @@ fn build_prompt_expander(
     sender: &ComponentSender<App>,
     syncing: &Rc<Cell<bool>>,
 ) -> (adw::ExpanderRow, gtk::TextBuffer, gtk::Label) {
-    let expander = adw::ExpanderRow::builder()
-        .title("Prompt-Template")
-        .subtitle("Konfigurierbares Template mit {{platzhaltern}}")
-        .use_markup(false)
-        .build();
+    let expander = build_plain_expander_row(
+        "Prompt-Template",
+        Some("Konfigurierbares Template mit {{platzhaltern}}"),
+    );
     let buffer = gtk::TextBuffer::new(None);
     let text_view = gtk::TextView::builder()
         .buffer(&buffer)
@@ -713,11 +700,7 @@ fn build_pause_expander(
     sender: &ComponentSender<App>,
     syncing: &Rc<Cell<bool>>,
 ) -> (adw::ExpanderRow, [adw::SpinRow; 6]) {
-    let expander = adw::ExpanderRow::builder()
-        .title("Pausen-Defaults (Sekunden)")
-        .subtitle(PAUSE_SUBTITLE)
-        .use_markup(false)
-        .build();
+    let expander = build_plain_expander_row("Pausen-Defaults (Sekunden)", Some(PAUSE_SUBTITLE));
     let rows = [
         build_pause_spin_row(
             "Nach Titel / Kapitelansage",
@@ -749,10 +732,7 @@ fn build_pause_expander(
     for row in &rows {
         expander.add_row(row);
     }
-    let reset_row = adw::ActionRow::builder()
-        .title("Standardwerte wiederherstellen")
-        .use_markup(false)
-        .build();
+    let reset_row = build_plain_action_row("Standardwerte wiederherstellen", None);
     reset_row.add_suffix(&suffix_button("Zurücksetzen", sender.clone(), || {
         AppMsg::Input(InputMsg::Config(ConfigMsg::ResetPauseDefaults))
     }));
@@ -768,11 +748,11 @@ fn build_pause_spin_row(
 ) -> adw::SpinRow {
     let adj = gtk::Adjustment::new(1.5, 0.0, 60.0, 0.1, 0.5, 0.0);
     let row = adw::SpinRow::builder()
-        .title(title)
         .adjustment(&adj)
         .digits(1)
         .use_markup(false)
         .build();
+    row.set_title(title);
     let tx = sender.clone();
     let guard = Rc::clone(syncing);
     row.connect_value_notify(move |spin| {
@@ -985,11 +965,10 @@ fn build_details_expander() -> (gtk::ListBox, gtk::TextBuffer) {
         .min_content_height(220)
         .child(&view)
         .build();
-    let expander = adw::ExpanderRow::builder()
-        .title("Plan-Details & FFmpeg-Befehl")
-        .subtitle("Vollständig bearbeitbar im Tab „Review & Export“")
-        .use_markup(false)
-        .build();
+    let expander = build_plain_expander_row(
+        "Plan-Details & FFmpeg-Befehl",
+        Some("Vollständig bearbeitbar im Tab „Review & Export“"),
+    );
     expander.add_row(&scroller);
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -1006,11 +985,7 @@ fn build_path_row(
     sender: ComponentSender<App>,
     make_msg: impl Fn() -> AppMsg + 'static,
 ) -> adw::ActionRow {
-    let row = adw::ActionRow::builder()
-        .title(title)
-        .subtitle(subtitle)
-        .use_markup(false)
-        .build();
+    let row = build_plain_action_row(title, Some(subtitle));
     row.add_suffix(&suffix_button(button_label, sender, make_msg));
     row
 }
@@ -1022,10 +997,7 @@ fn build_clearable_path_row(
     make_open_msg: impl Fn() -> AppMsg + 'static,
     make_clear_msg: impl Fn() -> AppMsg + 'static,
 ) -> (adw::ActionRow, gtk::Button) {
-    let row = adw::ActionRow::builder()
-        .title(title)
-        .use_markup(false)
-        .build();
+    let row = build_plain_action_row(title, None);
     let clear_btn = clear_icon_button(sender.clone(), make_clear_msg);
     clear_btn.set_visible(false);
     row.add_suffix(&suffix_button(button_label, sender.clone(), make_open_msg));
@@ -1096,6 +1068,35 @@ pub(crate) fn escape_markup_text(text: &str) -> String {
     glib::markup_escape_text(text).to_string()
 }
 
+/// Erzeugt eine `adw::ExpanderRow` mit deaktiviertem Pango-Markup.
+///
+/// `use_markup(false)` muss vor `set_title`/`set_subtitle` abgeschlossen sein,
+/// weil Libadwaita `use-markup` per `GBinding` an die interne Header-`ActionRow`
+/// weitergibt und `.subtitle(...)` während `g_object_new` (bei eingefrorener
+/// Notify-Queue) noch mit aktivem Markup geparst würde.
+pub(crate) fn build_plain_expander_row(title: &str, subtitle: Option<&str>) -> adw::ExpanderRow {
+    let row = adw::ExpanderRow::builder().use_markup(false).build();
+    row.set_title(title);
+    if let Some(subtitle) = subtitle {
+        row.set_subtitle(subtitle);
+    }
+    row
+}
+
+/// Erzeugt eine `adw::ActionRow` mit deaktiviertem Pango-Markup.
+///
+/// Setzt `title` und optional `subtitle` erst nach dem Bau mit `use_markup(false)`,
+/// damit Sonderzeichen wie `&`, `<` oder `>` beim Erzeugen keine `Gtk-WARNING`
+/// auslösen.
+pub(crate) fn build_plain_action_row(title: &str, subtitle: Option<&str>) -> adw::ActionRow {
+    let row = adw::ActionRow::builder().use_markup(false).build();
+    row.set_title(title);
+    if let Some(subtitle) = subtitle {
+        row.set_subtitle(subtitle);
+    }
+    row
+}
+
 fn build_preferences_group(title: &str) -> adw::PreferencesGroup {
     adw::PreferencesGroup::builder()
         .title(escape_markup_text(title))
@@ -1105,6 +1106,29 @@ fn build_preferences_group(title: &str) -> adw::PreferencesGroup {
 #[cfg(test)]
 mod tests {
     use super::escape_markup_text;
+
+    fn find_unsafe_row_builders(source: &str) -> Vec<String> {
+        const BUILDERS: &[&str] = &[
+            "adw::ExpanderRow::builder()",
+            "adw::ActionRow::builder()",
+            "adw::SwitchRow::builder()",
+            "adw::SpinRow::builder()",
+            "adw::EntryRow::builder()",
+            "adw::PasswordEntryRow::builder()",
+        ];
+        let code = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        let mut hits = Vec::new();
+        for builder in BUILDERS {
+            for (idx, matched) in code.match_indices(builder) {
+                let rest = &code[idx + matched.len()..];
+                let chain = rest.split(".build()").next().unwrap_or(rest);
+                if chain.contains(".title(") || chain.contains(".subtitle(") {
+                    hits.push(format!("{builder}: {chain}"));
+                }
+            }
+        }
+        hits
+    }
 
     #[test]
     fn escape_markup_text_escapes_group_titles_and_special_chars() {
@@ -1119,5 +1143,26 @@ mod tests {
         );
         assert_eq!(escape_markup_text("<a & b>"), "&lt;a &amp; b&gt;");
         assert_eq!(escape_markup_text("Gemini API"), "Gemini API");
+    }
+
+    #[test]
+    fn row_builders_defer_title_and_subtitle_until_after_build() {
+        let unsafe_snippet = r#"adw::ExpanderRow::builder().title("Plan-Details & FFmpeg-Befehl").subtitle("Vollständig bearbeitbar im Tab „Review & Export“").use_markup(false).build()"#;
+        assert_eq!(find_unsafe_row_builders(unsafe_snippet).len(), 1);
+
+        let safe_snippet = r#"let row = adw::ExpanderRow::builder().use_markup(false).build(); row.set_title("Plan-Details & FFmpeg-Befehl"); row.set_subtitle("Vollständig bearbeitbar im Tab „Review & Export“");"#;
+        assert!(find_unsafe_row_builders(safe_snippet).is_empty());
+
+        let ui_hits = find_unsafe_row_builders(include_str!("ui_sections.rs"));
+        assert!(
+            ui_hits.is_empty(),
+            "unsichere Row-Builder in ui_sections.rs: {ui_hits:?}"
+        );
+
+        let review_hits = find_unsafe_row_builders(include_str!("review_ui.rs"));
+        assert!(
+            review_hits.is_empty(),
+            "unsichere Row-Builder in review_ui.rs: {review_hits:?}"
+        );
     }
 }
