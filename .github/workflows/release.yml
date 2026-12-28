@@ -26,7 +26,7 @@ jobs:
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Versionskonsistenz zwischen Tag, Cargo.toml und Metainfo prüfen
         id: version
@@ -64,13 +64,15 @@ jobs:
       attestations: write
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Rust-Toolchain einrichten
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       - name: Rust-Cache laden
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Desktop-Validierungs- und Build-Abhängigkeiten installieren
         run: |
@@ -78,7 +80,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends desktop-file-utils appstream libgtk-4-dev libadwaita-1-dev pkg-config
 
       - name: cargo-deb installieren
-        uses: taiki-e/install-action@cargo-deb
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-deb
+          fallback: none
 
       - name: Release-Binaries bauen und .deb-Paket erzeugen
         run: |
@@ -120,7 +125,7 @@ jobs:
 
       - name: Build-Provenance-Attestation für .deb erzeugen
         id: attest
-        uses: actions/attest@v4
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ steps.package.outputs.deb_file }}
           push-to-registry: false

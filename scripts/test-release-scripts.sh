@@ -331,8 +331,9 @@ for raw in raw_steps:
     steps.append(step)
 
 package_idx = next((i for i, s in enumerate(steps) if s.get("id") == "package"), None)
+attest_uses_re = re.compile(r"^actions/attest@[0-9a-f]{40}\s+#\s+\S+")
 attest_idx = next(
-    (i for i, s in enumerate(steps) if s.get("uses") == "actions/attest@v4"),
+    (i for i, s in enumerate(steps) if attest_uses_re.match(str(s.get("uses", "")))),
     None,
 )
 release_idx = next(
@@ -343,7 +344,7 @@ release_idx = next(
 if package_idx is None:
     fail("Step mit id: package im release-Job nicht gefunden")
 if attest_idx is None:
-    fail("Step mit uses: actions/attest@v4 im release-Job nicht gefunden")
+    fail("Step mit SHA-gepinntem actions/attest@<40-hex-sha> # <version> im release-Job nicht gefunden")
 if release_idx is None:
     fail("Step mit 'gh release create' im release-Job nicht gefunden")
 if not (package_idx < attest_idx < release_idx):
@@ -396,10 +397,404 @@ for lineno, line in enumerate(lines, start=1):
         elif "${{" in after:
             fail(f"Direkte '${{{{ ... }}}}'-Interpolation in run:-Zeile {lineno}: {line}")
 
-print("release.yml Prüfungen OK (Permissions, actions/attest@v4, Reihenfolge, Release Notes, env-Isolation).")
+print("release.yml Prüfungen OK (Permissions, actions/attest@<sha>, Reihenfolge, Release Notes, env-Isolation).")
 PY
 }
 assert_ok "release.yml Sicherheits- und Attestation-Checks" check_release_workflow
+
+echo ""
+echo "=== 6. Workflow-SHA-Pinning- & Supply-Chain-Prüfungen ==="
+check_workflow_sha_pinning() {
+    local workflow_file="$1"
+    python3 - "${workflow_file}" <<'PY'
+import pathlib
+import re
+import sys
+
+workflow_path = pathlib.Path(sys.argv[1])
+text = workflow_path.read_text(encoding="utf-8")
+lines = text.splitlines()
+
+try:
+    import yaml  # type: ignore[import-untyped]
+except ImportError:
+    yaml = None
+
+if yaml is not None:
+    yaml.safe_load(text)
+
+
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def fail(msg: str) -> None:
+    print(f"FAIL ({workflow_path.name}): {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def parse_kv(text: str) -> tuple[str, str] | None:
+    stripped = text.strip()
+    if not stripped or stripped.startswith("#") or ":" not in stripped:
+        return None
+    key, value = stripped.split(":", 1)
+    return key.strip(), value.strip()
+
+
+LOCAL_USES_RE = re.compile(r"^\./[^\s@]+$")
+SHA_PINNED_USES_RE = re.compile(
+    r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}\s+#\s+\S+.*$"
+)
+DOCKER_PINNED_USES_RE = re.compile(r"^docker://\S+@sha256:[0-9a-f]{64}\s+#\s+\S+.*$")
+
+external_uses_count = 0
+in_run_block = False
+run_indent = 0
+
+for lineno, line in enumerate(lines, start=1):
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    ind = indent_of(line)
+    if in_run_block:
+        if ind > run_indent:
+            if "${{" in line:
+                fail(f"Direkte '${{{{ ... }}}}'-Interpolation in run:-Block Zeile {lineno}: {line}")
+            continue
+        in_run_block = False
+    if re.match(r"^\s*(?:-\s+)?run:\s*", line):
+        after = re.sub(r"^\s*(?:-\s+)?run:\s*", "", line).strip()
+        if after in ("|", "|-", ">", ">-"):
+            in_run_block = True
+            run_indent = ind
+        elif "${{" in after:
+            fail(f"Direkte '${{{{ ... }}}}'-Interpolation in run:-Zeile {lineno}: {line}")
+        continue
+    m_uses = re.match(r"^(?:-\s+)?uses:\s*(.+?)\s*$", stripped)
+    if not m_uses:
+        continue
+    uses_val = m_uses.group(1)
+    if LOCAL_USES_RE.match(uses_val):
+        continue
+    if uses_val.startswith("docker://"):
+        if not DOCKER_PINNED_USES_RE.match(uses_val):
+            fail(f"Zeile {lineno}: docker://-Referenz muss per @sha256:<64-hex> # <tag> gepinnt sein: {uses_val!r}")
+        external_uses_count += 1
+        continue
+    if not SHA_PINNED_USES_RE.match(uses_val):
+        fail(
+            f"Zeile {lineno}: externe Action muss auf 40-stelligen Commit-SHA mit Versionskommentar "
+            f"gepinnt sein (owner/repo@<40-hex> # <version>): {uses_val!r}"
+        )
+    external_uses_count += 1
+
+if external_uses_count == 0:
+    fail("Keine externen uses:-Referenzen gefunden (Prüfung darf nicht vakuum bestanden werden)")
+
+# Step-Level-Prüfungen für dtolnay/rust-toolchain und taiki-e/install-action
+in_jobs = False
+current_job: str | None = None
+in_steps = False
+raw_steps: list[list[str]] = []
+
+def flush_job_steps(job_name: str, job_steps: list[list[str]]) -> None:
+    for raw in job_steps:
+        uses_val = ""
+        with_map: dict[str, str] = {}
+        in_with = False
+        with_key_indent: int | None = None
+        step_key_indent: int | None = None
+        in_step_run = False
+        step_run_indent = 0
+        for sline in raw:
+            sstripped = sline.strip()
+            if not sstripped or sstripped.startswith("#"):
+                continue
+            sind = indent_of(sline)
+            if in_step_run:
+                if sind > step_run_indent:
+                    continue
+                in_step_run = False
+            if step_key_indent is None:
+                step_key_indent = sind
+            if in_with:
+                if sind > step_key_indent:
+                    if with_key_indent is None:
+                        with_key_indent = sind
+                    if sind == with_key_indent:
+                        kv = parse_kv(sline)
+                        if kv:
+                            with_map[kv[0]] = kv[1]
+                    continue
+                in_with = False
+                with_key_indent = None
+            if sind == step_key_indent:
+                kv = parse_kv(sline)
+                if not kv:
+                    continue
+                k, v = kv
+                if k == "uses":
+                    uses_val = v
+                elif k == "with":
+                    in_with = True
+                elif k == "run" and v in ("|", "|-", ">", ">-"):
+                    in_step_run = True
+                    step_run_indent = sind
+        if uses_val.startswith("dtolnay/rust-toolchain@"):
+            toolchain = with_map.get("toolchain", "").strip().strip("'\"")
+            if not toolchain:
+                fail(f"Job '{job_name}': dtolnay/rust-toolchain benötigt explizites 'with: toolchain:'")
+        if uses_val.startswith("taiki-e/install-action@"):
+            tool = with_map.get("tool", "").strip().strip("'\"")
+            fallback = with_map.get("fallback", "").strip().strip("'\"")
+            if not tool:
+                fail(f"Job '{job_name}': taiki-e/install-action benötigt 'with: tool:'")
+            if fallback != "none":
+                fail(
+                    f"Job '{job_name}': taiki-e/install-action benötigt 'with: fallback: none', "
+                    f"gefunden: {fallback!r}"
+                )
+
+for line in lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    ind = indent_of(line)
+    if ind == 0:
+        if current_job is not None:
+            flush_job_steps(current_job, raw_steps)
+        in_jobs = stripped == "jobs:"
+        current_job = None
+        in_steps = False
+        raw_steps = []
+        continue
+    if in_jobs and ind == 2 and re.match(r"^[A-Za-z0-9_-]+:$", stripped):
+        if current_job is not None:
+            flush_job_steps(current_job, raw_steps)
+        current_job = stripped[:-1]
+        in_steps = False
+        raw_steps = []
+        continue
+    if in_jobs and current_job is not None:
+        if ind == 4:
+            in_steps = stripped == "steps:"
+            continue
+        if in_steps:
+            if stripped.startswith("- ") and ind == 6:
+                raw_steps.append(["        " + line[8:]])
+            elif raw_steps:
+                raw_steps[-1].append(line)
+
+if current_job is not None:
+    flush_job_steps(current_job, raw_steps)
+
+print(f"{workflow_path.name}: {external_uses_count} externe uses:-Referenzen SHA-gepinnt und geprüft.")
+PY
+}
+
+assert_ok "SHA-Pinning & Supply-Chain-Check ci.yml" check_workflow_sha_pinning "${REPO_ROOT}/.github/workflows/ci.yml"
+assert_ok "SHA-Pinning & Supply-Chain-Check release.yml" check_workflow_sha_pinning "${REPO_ROOT}/.github/workflows/release.yml"
+
+FIX_WF_UNPINNED="${TMP_DIR}/wf-unpinned.yml"
+cat > "${FIX_WF_UNPINNED}" <<'EOF'
+name: Bad
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/attest@v4
+EOF
+assert_fail "Negativtest: unpinned Tag actions/attest@v4" check_workflow_sha_pinning "${FIX_WF_UNPINNED}"
+
+FIX_WF_SHORT_SHA="${TMP_DIR}/wf-short-sha.yml"
+cat > "${FIX_WF_SHORT_SHA}" <<'EOF'
+name: Bad
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e # v7.0.1
+EOF
+assert_fail "Negativtest: Kurz-SHA bei actions/checkout" check_workflow_sha_pinning "${FIX_WF_SHORT_SHA}"
+
+FIX_WF_NO_COMMENT="${TMP_DIR}/wf-no-comment.yml"
+cat > "${FIX_WF_NO_COMMENT}" <<'EOF'
+name: Bad
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+EOF
+assert_fail "Negativtest: 40-stelliger SHA ohne Versionskommentar" check_workflow_sha_pinning "${FIX_WF_NO_COMMENT}"
+
+FIX_WF_NO_TOOLCHAIN="${TMP_DIR}/wf-no-toolchain.yml"
+cat > "${FIX_WF_NO_TOOLCHAIN}" <<'EOF'
+name: Bad
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+EOF
+assert_fail "Negativtest: dtolnay/rust-toolchain ohne with: toolchain:" check_workflow_sha_pinning "${FIX_WF_NO_TOOLCHAIN}"
+
+FIX_WF_NO_FALLBACK="${TMP_DIR}/wf-no-fallback.yml"
+cat > "${FIX_WF_NO_FALLBACK}" <<'EOF'
+name: Bad
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-deb
+EOF
+assert_fail "Negativtest: taiki-e/install-action ohne fallback: none" check_workflow_sha_pinning "${FIX_WF_NO_FALLBACK}"
+
+echo ""
+echo "=== 7. Dependabot-Konfiguration prüfen (.github/dependabot.yml) ==="
+check_dependabot_config() {
+    python3 - "${REPO_ROOT}/.github/dependabot.yml" <<'PY'
+import pathlib
+import re
+import sys
+
+config_path = pathlib.Path(sys.argv[1])
+if not config_path.is_file():
+    print(f"FAIL: {config_path} existiert nicht", file=sys.stderr)
+    sys.exit(1)
+
+text = config_path.read_text(encoding="utf-8")
+lines = text.splitlines()
+
+try:
+    import yaml  # type: ignore[import-untyped]
+except ImportError:
+    yaml = None
+
+if yaml is not None:
+    yaml.safe_load(text)
+
+
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def strip_quotes(val: str) -> str:
+    val = val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1]
+    return val
+
+
+def parse_kv(text: str) -> tuple[str, str] | None:
+    stripped = text.strip()
+    if not stripped or stripped.startswith("#") or ":" not in stripped:
+        return None
+    key, value = stripped.split(":", 1)
+    return key.strip(), value.strip()
+
+
+def fail(msg: str) -> None:
+    print(f"FAIL (dependabot.yml): {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+version_val: str | None = None
+in_updates = False
+raw_entries: list[list[str]] = []
+
+for line in lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    ind = indent_of(line)
+    if ind == 0:
+        kv = parse_kv(line)
+        if kv and kv[0] == "version":
+            version_val = strip_quotes(kv[1])
+            in_updates = False
+        elif stripped == "updates:":
+            in_updates = True
+        else:
+            in_updates = False
+        continue
+    if in_updates:
+        if ind == 2 and stripped.startswith("- "):
+            raw_entries.append(["    " + line[4:]])
+        elif raw_entries:
+            raw_entries[-1].append(line)
+
+if version_val != "2":
+    fail(f"version muss '2' sein, gefunden: {version_val!r}")
+
+entries: dict[str, dict[str, object]] = {}
+for raw in raw_entries:
+    entry: dict[str, object] = {}
+    section: str | None = None
+    sub_map: dict[str, str] = {}
+    for line in raw:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        ind = indent_of(line)
+        if ind == 4:
+            if section is not None:
+                entry[section] = sub_map
+                section = None
+                sub_map = {}
+            kv = parse_kv(line)
+            if not kv:
+                continue
+            k, v = kv
+            if v == "":
+                section = k
+                sub_map = {}
+            else:
+                entry[k] = strip_quotes(v)
+        elif ind == 6 and section is not None:
+            kv = parse_kv(line)
+            if kv:
+                sub_map[kv[0]] = strip_quotes(kv[1])
+    if section is not None:
+        entry[section] = sub_map
+    eco = entry.get("package-ecosystem")
+    if isinstance(eco, str):
+        entries[eco] = entry
+
+for eco in ("github-actions", "cargo"):
+    if eco not in entries:
+        fail(f"Erwarteter Ecosystem-Block '{eco}' fehlt")
+    e = entries[eco]
+    if e.get("directory") != "/":
+        fail(f"{eco}: directory muss '/' sein, gefunden: {e.get('directory')!r}")
+    sched = e.get("schedule")
+    if not isinstance(sched, dict) or sched.get("interval") != "weekly":
+        fail(f"{eco}: schedule.interval muss 'weekly' sein, gefunden: {sched!r}")
+    cooldown = e.get("cooldown")
+    if not isinstance(cooldown, dict) or not re.match(r"^[0-9]+$", str(cooldown.get("default-days", ""))):
+        fail(f"{eco}: cooldown.default-days muss eine ganze Zahl sein, gefunden: {cooldown!r}")
+    if eco == "github-actions":
+        semver_keys = [k for k in cooldown if k.startswith("semver-") and k.endswith("-days")]
+        if semver_keys:
+            fail(f"github-actions unterstützt kein SemVer-Cooldown-Splitting: {semver_keys!r}")
+    groups = e.get("groups")
+    if not isinstance(groups, dict) or not groups:
+        fail(f"{eco}: groups darf nicht leer sein, gefunden: {groups!r}")
+    limit = str(e.get("open-pull-requests-limit", ""))
+    if not re.match(r"^[1-9][0-9]*$", limit):
+        fail(f"{eco}: open-pull-requests-limit muss eine positive Ganzzahl sein, gefunden: {limit!r}")
+
+print("dependabot.yml Prüfungen OK (version: 2, github-actions & cargo, weekly, cooldown, groups).")
+PY
+}
+assert_ok "Dependabot-Konfiguration (.github/dependabot.yml)" check_dependabot_config
 
 echo ""
 echo "Alle ${PASS_COUNT} Tests erfolgreich bestanden."
