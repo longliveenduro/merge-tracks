@@ -3,6 +3,7 @@
 mod app;
 mod audio_preview;
 mod dialogs;
+mod input_memory;
 mod notifications;
 mod review_state;
 mod review_ui;

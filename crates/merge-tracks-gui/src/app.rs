@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use merge_tracks_core::{
     AnalysisOutcome, ApiKey, KeyringAvailability, PreviewOptions, RunExportRequest,
-    SplitValidationMode, UserConfigSource, load_merge_plan, save_merge_plan,
+    SplitValidationMode, UserConfigSource, default_last_inputs_path, load_merge_plan,
+    save_merge_plan,
 };
 use relm4::adw;
 use relm4::adw::prelude::*;
@@ -18,6 +19,7 @@ use relm4::{
 
 use crate::audio_preview::AudioPreviewPlayer;
 use crate::dialogs;
+use crate::input_memory::InputMemory;
 use crate::notifications;
 use crate::review_state::{MetadataField, NewSplitDraft, PreviewKey, PreviewUiState, ReviewState};
 use crate::review_ui::{ReviewSectionWidgets, ReviewViewContext};
@@ -246,6 +248,7 @@ pub struct App {
     pulse_timer_active: Rc<Cell<bool>>,
     worker: WorkerController<PipelineWorker>,
     settings: GuiSettings,
+    memory: InputMemory,
     discovery_preview: Option<DiscoveryPreview>,
     prompt_error: Option<String>,
     pause_save_error: Option<String>,
@@ -362,8 +365,13 @@ impl SimpleComponent for App {
     ) -> ComponentParts<Self> {
         relm4::set_global_css(APP_CSS);
         gtk::Window::set_default_icon_name(crate::APP_ID);
-        let (settings, config_warning) =
+        let (mut settings, config_warning) =
             GuiSettings::load_initial(&UserConfigSource::SystemDefault);
+        let (memory, restored) = InputMemory::restore(
+            default_last_inputs_path(),
+            &mut settings,
+            &UserConfigSource::SystemDefault,
+        );
         let syncing = Rc::new(Cell::new(false));
         let sections = GuiSections::build(&sender, &syncing);
         let review_widgets = ReviewSectionWidgets::build(&sender, &syncing);
@@ -379,8 +387,11 @@ impl SimpleComponent for App {
             worker,
             settings,
         );
-        model.last_error =
-            config_warning.map(|detail| ("Hinweis zur Konfiguration".to_owned(), detail));
+        model.memory = memory;
+        model.refresh_discovery();
+        model.last_error = restored.problem.clone().or_else(|| {
+            config_warning.map(|detail| ("Hinweis zur Konfiguration".to_owned(), detail))
+        });
         model.prompt_error = validate_prompt_live(&model.settings.prompt_template).err();
 
         let widgets = view_output!();
@@ -396,6 +407,9 @@ impl SimpleComponent for App {
             &root,
             sender.clone(),
         );
+        if let Some(notice) = restored.notice() {
+            model.show_toast(&notice);
+        }
         model.worker.emit(WorkerInput::CheckKeyring);
         model.sync_all_sections(&sender);
         ComponentParts { model, widgets }
@@ -409,6 +423,7 @@ impl SimpleComponent for App {
             AppMsg::Review(review_msg) => self.handle_review_msg(review_msg),
             AppMsg::Worker(output) => self.handle_worker_output(output, &sender),
         }
+        self.remember_inputs();
         self.sync_all_sections(&sender);
         self.ensure_pulse_timer();
     }
@@ -441,6 +456,7 @@ impl App {
             pulse_timer_active: Rc::new(Cell::new(false)),
             worker,
             settings,
+            memory: InputMemory::default(),
             discovery_preview: None,
             prompt_error: None,
             pause_save_error: None,
@@ -558,7 +574,7 @@ impl App {
             ConfigMsg::ClearOutput => self.settings.output_override = None,
             ConfigMsg::SetOverwrite(flag) => self.apply_overwrite(flag),
             ConfigMsg::SessionApiKeyChanged(value) => self.settings.session_api_key = value,
-            ConfigMsg::ModelChanged(model) => self.settings.llm_model = model,
+            ConfigMsg::ModelChanged(model) => self.set_model(model),
             other => self.handle_keyring_or_template_msg(other),
         }
     }
@@ -585,6 +601,7 @@ impl App {
             ConfigMsg::ResetPromptDefault => {
                 self.settings.reset_prompt_default();
                 self.prompt_error = validate_prompt_live(&self.settings.prompt_template).err();
+                self.persist_prompt();
             }
             ConfigMsg::PauseChanged(field, value) => self.set_pause_field(field, value),
             ConfigMsg::ResetPauseDefaults => self.reset_pause_fields(),
@@ -947,6 +964,34 @@ impl App {
     fn set_prompt(&mut self, template: String) {
         self.prompt_error = validate_prompt_live(&template).err();
         self.settings.prompt_template = template;
+        self.persist_prompt();
+    }
+
+    fn persist_prompt(&mut self) {
+        let result = self
+            .settings
+            .persist_prompt_template(&UserConfigSource::SystemDefault);
+        self.report_save_error(result);
+    }
+
+    fn set_model(&mut self, model: String) {
+        self.settings.llm_model = model;
+        let result = self
+            .settings
+            .persist_llm_model(&UserConfigSource::SystemDefault);
+        self.report_save_error(result);
+    }
+
+    /// Speichert geänderte Eingabefelder für den nächsten Start.
+    fn remember_inputs(&mut self) {
+        let result = self.memory.remember(&self.settings);
+        self.report_save_error(result);
+    }
+
+    fn report_save_error(&mut self, result: Result<(), String>) {
+        if let Err(detail) = result {
+            self.last_error = Some(("Einstellung nicht gespeichert".to_owned(), detail));
+        }
     }
 
     fn set_pause_field(&mut self, field: PauseField, value: f64) {

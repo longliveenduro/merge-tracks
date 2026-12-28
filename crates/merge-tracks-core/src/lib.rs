@@ -9,6 +9,7 @@ pub mod config;
 pub mod discovery;
 pub mod ffmpeg;
 pub mod keyring;
+pub mod last_inputs;
 pub mod llm;
 pub mod model;
 pub mod pipeline;
@@ -43,6 +44,9 @@ pub use keyring::{
     InMemoryApiKeyStore, KEYRING_APPLICATION, KEYRING_SCHEMA, KeyringAvailability, KeyringError,
     ResolvedApiKey, SimulatedKeyringFailure, SystemKeyring, gemini_attributes,
     probe_keyring_availability, read_env_api_key, resolve_gemini_api_key,
+};
+pub use last_inputs::{
+    LAST_INPUTS_FILENAME, LastInputs, default_last_inputs_path, load_last_inputs, save_last_inputs,
 };
 pub use llm::{
     AnalysisRequest, ApiKey, AudioInput, ChapterIdentification, DEFAULT_AUDIO_MIME_TYPE,
@@ -90,7 +94,9 @@ pub use transcript::{
     strip_prompt_blocks,
 };
 
-pub use user_config::{reset_user_pause_policy, save_user_pause_policy};
+pub use user_config::{
+    reset_user_pause_policy, save_user_llm_model, save_user_pause_policy, save_user_prompt_template,
+};
 
 /// Anwendungsname für CLI, GUI und Logging.
 pub const APP_NAME: &str = "merge-tracks";

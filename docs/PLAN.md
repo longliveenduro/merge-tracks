@@ -139,7 +139,7 @@ Vorrangsreihenfolge (später überschreibt früher):
 3. Projekt-/Ordnerkonfiguration: `.merge-tracks.toml` im Audio-Ordner
 4. CLI-Flags bzw. GUI-Overrides
 
-Im GUI geänderte Pausen-Defaults werden in die Benutzerkonfiguration geschrieben (Issue #40): nur `[pause_policy]`, formaterhaltend und atomar. Werte aus der Ordnerkonfiguration werden dabei nicht übernommen.
+Im GUI geänderte Pausen-Defaults werden in die Benutzerkonfiguration geschrieben (Issue #40): nur `[pause_policy]`, formaterhaltend und atomar. Werte aus der Ordnerkonfiguration werden dabei nicht übernommen. Ebenso werden `prompt.template` und `llm.model` gespeichert (Issue #41; Standardwerte entfernen den Eintrag). Setzt die Ordnerkonfiguration Prompt oder Modell, gelten Änderungen daran nur für die Sitzung. Reine Formulareingaben (Audio-Ordner, Transcript, Cover, Zielordner, Überschreiben) sind Anwendungszustand und liegen in `$XDG_STATE_HOME/merge-tracks/last-inputs.toml`.
 
 Das Standard-Prompt-Template entspricht wörtlich dem Wunsch aus Issue #1 und unterstützt Platzhalter, die vor dem API-Aufruf ersetzt werden:
 
