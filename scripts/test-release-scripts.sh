@@ -158,4 +158,248 @@ echo "=== 4. Negativtest für verify-deb.sh ==="
 assert_fail "verify-deb.sh mit fehlender .deb-Datei" "${VERIFY_DEB}" "${TMP_DIR}/nicht-vorhanden.deb"
 
 echo ""
+echo "=== 5. Release-Workflow-Prüfungen (release.yml) ==="
+check_release_workflow() {
+    python3 - "${REPO_ROOT}/.github/workflows/release.yml" <<'PY'
+import pathlib
+import re
+import sys
+
+workflow_path = pathlib.Path(sys.argv[1])
+lines = workflow_path.read_text(encoding="utf-8").splitlines()
+
+
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def parse_kv(text: str) -> tuple[str, str] | None:
+    stripped = text.strip()
+    if not stripped or stripped.startswith("#") or ":" not in stripped:
+        return None
+    key, value = stripped.split(":", 1)
+    return key.strip(), value.strip()
+
+
+def fail(msg: str) -> None:
+    print(f"FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+# 1. Top-level permissions
+top_permissions: dict[str, str] = {}
+in_top_perms = False
+for line in lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    ind = indent_of(line)
+    if ind == 0:
+        in_top_perms = stripped == "permissions:"
+        continue
+    if in_top_perms and ind == 2:
+        kv = parse_kv(line)
+        if kv:
+            top_permissions[kv[0]] = kv[1]
+
+if top_permissions != {"contents": "read"}:
+    fail(f"Top-Level-Permissions müssen exakt {{'contents': 'read'}} sein, gefunden: {top_permissions!r}")
+
+# 2. Jobs parsen
+jobs: dict[str, list[str]] = {}
+in_jobs = False
+current_job: str | None = None
+for line in lines:
+    stripped = line.strip()
+    if not stripped:
+        if current_job is not None:
+            jobs[current_job].append(line)
+        continue
+    ind = indent_of(line)
+    if ind == 0:
+        in_jobs = stripped == "jobs:"
+        current_job = None
+        continue
+    if in_jobs and ind == 2 and re.match(r"^[A-Za-z0-9_-]+:$", stripped):
+        current_job = stripped[:-1]
+        jobs[current_job] = []
+        continue
+    if in_jobs and current_job is not None:
+        jobs[current_job].append(line)
+
+for expected_job in ("verify-version", "ci", "release"):
+    if expected_job not in jobs:
+        fail(f"Erwarteter Job '{expected_job}' fehlt in release.yml")
+
+
+def parse_job_permissions(job_lines: list[str]) -> dict[str, str]:
+    perms: dict[str, str] = {}
+    in_perms = False
+    for line in job_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        ind = indent_of(line)
+        if ind == 4:
+            in_perms = stripped == "permissions:"
+            continue
+        if in_perms and ind == 6:
+            kv = parse_kv(line)
+            if kv:
+                perms[kv[0]] = kv[1]
+        elif in_perms and ind < 6:
+            in_perms = False
+    return perms
+
+
+for ro_job in ("verify-version", "ci"):
+    perms = parse_job_permissions(jobs[ro_job])
+    write_scopes = [k for k, v in perms.items() if v == "write"]
+    if write_scopes:
+        fail(f"Job '{ro_job}' darf keine Write-Berechtigungen haben: {write_scopes!r}")
+
+release_perms = parse_job_permissions(jobs["release"])
+expected_release_perms = {
+    "contents": "write",
+    "id-token": "write",
+    "attestations": "write",
+}
+if release_perms != expected_release_perms:
+    fail(
+        f"Job 'release' Permissions müssen exakt {expected_release_perms!r} sein, "
+        f"gefunden: {release_perms!r}"
+    )
+
+# 3. Steps im release-Job parsen
+steps: list[dict[str, object]] = []
+in_steps = False
+raw_steps: list[list[str]] = []
+for line in jobs["release"]:
+    stripped = line.strip()
+    ind = indent_of(line) if stripped else 999
+    if stripped and ind == 4:
+        in_steps = stripped == "steps:"
+        continue
+    if in_steps:
+        if stripped.startswith("- ") and ind == 6:
+            raw_steps.append(["        " + line[8:]])
+        elif raw_steps:
+            raw_steps[-1].append(line)
+
+for raw in raw_steps:
+    step: dict[str, object] = {"env": {}, "with": {}, "run": ""}
+    section: str | None = None
+    run_lines: list[str] = []
+    for line in raw:
+        stripped = line.strip()
+        if not stripped:
+            if section == "run":
+                run_lines.append("")
+            continue
+        ind = indent_of(line)
+        if section == "run":
+            if ind > 8:
+                run_lines.append(line)
+                continue
+            step["run"] = "\n".join(run_lines)
+            section = None
+        if ind == 8:
+            kv = parse_kv(line)
+            if not kv:
+                continue
+            k, v = kv
+            if k in ("env", "with"):
+                section = k
+            elif k == "run":
+                if v in ("|", "|-", ">", ">-"):
+                    section = "run"
+                    run_lines = []
+                else:
+                    step["run"] = v
+                    section = None
+            else:
+                step[k] = v
+                section = None
+        elif ind == 10 and section in ("env", "with"):
+            kv = parse_kv(line)
+            if kv:
+                mapping = step[section]
+                assert isinstance(mapping, dict)
+                mapping[kv[0]] = kv[1]
+    if section == "run":
+        step["run"] = "\n".join(run_lines)
+    steps.append(step)
+
+package_idx = next((i for i, s in enumerate(steps) if s.get("id") == "package"), None)
+attest_idx = next(
+    (i for i, s in enumerate(steps) if s.get("uses") == "actions/attest@v4"),
+    None,
+)
+release_idx = next(
+    (i for i, s in enumerate(steps) if "gh release create" in str(s.get("run", ""))),
+    None,
+)
+
+if package_idx is None:
+    fail("Step mit id: package im release-Job nicht gefunden")
+if attest_idx is None:
+    fail("Step mit uses: actions/attest@v4 im release-Job nicht gefunden")
+if release_idx is None:
+    fail("Step mit 'gh release create' im release-Job nicht gefunden")
+if not (package_idx < attest_idx < release_idx):
+    fail(
+        f"Falsche Step-Reihenfolge: package={package_idx}, attest={attest_idx}, "
+        f"release={release_idx} (erwartet: package < attest < release)"
+    )
+
+attest_step = steps[attest_idx]
+attest_with = attest_step["with"]
+assert isinstance(attest_with, dict)
+if attest_with.get("subject-path") != "${{ steps.package.outputs.deb_file }}":
+    fail(f"Unerwartetes subject-path in attest-Step: {attest_with.get('subject-path')!r}")
+if attest_with.get("push-to-registry") != "false":
+    fail(f"push-to-registry muss 'false' sein, gefunden: {attest_with.get('push-to-registry')!r}")
+
+release_step = steps[release_idx]
+release_env = release_step["env"]
+assert isinstance(release_env, dict)
+if release_env.get("ATTESTATION_URL") != "${{ steps.attest.outputs.attestation-url }}":
+    fail(
+        "Release-Step muss ATTESTATION_URL aus steps.attest.outputs.attestation-url über env: beziehen, "
+        f"gefunden: {release_env.get('ATTESTATION_URL')!r}"
+    )
+
+release_run = str(release_step["run"])
+expected_verify = "gh attestation verify ${DEB_NAME} -R ${GITHUB_REPOSITORY}"
+if expected_verify not in release_run:
+    fail(f"Release Notes enthalten nicht '{expected_verify}'")
+
+# 4. Keine direkte ${{ ... }}-Interpolation in run:-Blöcken der gesamten Datei
+in_run_block = False
+run_indent = 0
+for lineno, line in enumerate(lines, start=1):
+    stripped = line.strip()
+    if not stripped:
+        continue
+    ind = indent_of(line)
+    if in_run_block:
+        if ind > run_indent:
+            if "${{" in line:
+                fail(f"Direkte '${{{{ ... }}}}'-Interpolation in run:-Block Zeile {lineno}: {line}")
+            continue
+        in_run_block = False
+    if re.match(r"^\s*run:\s*", line):
+        after = re.sub(r"^\s*run:\s*", "", line).strip()
+        if after in ("|", "|-", ">", ">-"):
+            in_run_block = True
+            run_indent = ind
+        elif "${{" in after:
+            fail(f"Direkte '${{{{ ... }}}}'-Interpolation in run:-Zeile {lineno}: {line}")
+
+print("release.yml Prüfungen OK (Permissions, actions/attest@v4, Reihenfolge, Release Notes, env-Isolation).")
+PY
+}
+assert_ok "release.yml Sicherheits- und Attestation-Checks" check_release_workflow
+
+echo ""
 echo "Alle ${PASS_COUNT} Tests erfolgreich bestanden."

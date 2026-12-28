@@ -55,11 +55,13 @@ jobs:
       contents: read
 
   release:
-    name: .deb bauen, prüfen & GitHub Release veröffentlichen
+    name: .deb bauen, prüfen, attestieren & GitHub Release veröffentlichen
     needs: [verify-version, ci]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Repository auschecken
         uses: actions/checkout@v7
@@ -116,6 +118,13 @@ jobs:
             echo "sha256=${SHA256_VALUE}"
           } >> "${GITHUB_OUTPUT}"
 
+      - name: Build-Provenance-Attestation für .deb erzeugen
+        id: attest
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ steps.package.outputs.deb_file }}
+          push-to-registry: false
+
       - name: GitHub Release erstellen und Assets hochladen
         env:
           GH_TOKEN: ${{ github.token }}
@@ -126,16 +135,22 @@ jobs:
           SHA_FILE: ${{ steps.package.outputs.sha_file }}
           SHA_NAME: ${{ steps.package.outputs.sha_name }}
           SHA256_VALUE: ${{ steps.package.outputs.sha256 }}
+          ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
         run: |
           INSTALL_NOTES="$(printf '%s\n' \
             '## Installation (Ubuntu 26.04 LTS, amd64 / Wayland)' \
             '' \
             '```bash' \
             "sha256sum -c ${SHA_NAME}" \
+            '# Optional (benötigt GitHub CLI "gh"): kryptografische Build-Herkunft prüfen' \
+            "gh attestation verify ${DEB_NAME} -R ${GITHUB_REPOSITORY}" \
             "sudo apt install ./${DEB_NAME}" \
             '```' \
             '' \
             "**SHA256 (\`${DEB_NAME}\`):** \`${SHA256_VALUE}\`")"
+          if [[ -n "${ATTESTATION_URL}" ]]; then
+            INSTALL_NOTES="${INSTALL_NOTES}"$'\n'"**Build-Provenance-Attestation:** ${ATTESTATION_URL}"
+          fi
 
           if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Release '${RELEASE_TAG}' existiert bereits – aktualisiere Assets."

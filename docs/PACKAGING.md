@@ -104,7 +104,7 @@ Installiert beide Binaries, `.desktop`-Datei (mit absolutem `Exec`-Pfad), SVG-Ic
 
 ## 6. Automatisierter GitHub-Release-Prozess
 
-Der Workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml) erstellt beim Push eines Versions-Tags automatisch ein GitHub Release inklusive `.deb`-Paket und `.sha256`-Prüfsumme.
+Der Workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml) erstellt beim Push eines Versions-Tags automatisch ein GitHub Release inklusive `.deb`-Paket, `.sha256`-Prüfsumme und GitHub Build-Provenance-Attestation (SLSA).
 
 - **Unterstützte Tags:** Sowohl `v*`-Tags (z. B. `v0.2.0`, `v0.2.0-rc.1`) als auch SemVer-Tags ohne führendes `v` (z. B. `0.2.0`, `0.2.0-rc.1`). Pre-Release-Tags (mit `-`, z. B. `-alpha.1`, `-rc.1`) werden automatisch als GitHub Pre-Release (`--prerelease`) veröffentlicht.
 - **Kein Draft-Umweg:** Nach bestandenen Prüfungen wird das Release direkt veröffentlicht; ein erneuter Workflow-Lauf auf demselben Tag aktualisiert die Assets idempotent (`--clobber`).
@@ -133,11 +133,23 @@ git push origin v0.2.0
 
 1. **`verify-version`:** Prüft Tag-Format, Konsistenz zwischen Tag, `Cargo.toml` (Workspace & Member) und dem neuesten `<release>`-Eintrag in der AppStream-Metainfo via `./scripts/verify-release-version.sh` sowie `desktop-file-validate` und `appstreamcli validate --pedantic --strict --no-net`.
 2. **`ci`:** Ruft [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) via `workflow_call` auf und führt die vollständigen Qualitäts-Gates aus (`fmt`, `clippy`, `test`, `gui`, `complexity` / `lizard CCN <= 8`; `coverage` und doppeltes `packaging` werden übersprungen).
-3. **`release`:** Baut die Release-Binaries mit `cargo build --release --locked`, erzeugt das `.deb`-Paket via `cargo-deb`, prüft es inklusive Version und Dateibaum (`./scripts/verify-deb.sh --expected-version`), erzeugt die `.sha256`-Datei (mit Basisnamen für direktes `sha256sum -c`) und veröffentlicht beide Assets mit Installationshinweis + automatisch generierten Release Notes (`--generate-notes`).
+3. **`release`:** Arbeitet mit minimalen Job-Berechtigungen (`contents: write`, `id-token: write`, `attestations: write`; Top-Level bleibt `contents: read`). Baut die Release-Binaries mit `cargo build --release --locked`, erzeugt das `.deb`-Paket via `cargo-deb`, prüft es inklusive Version und Dateibaum (`./scripts/verify-deb.sh --expected-version`), erzeugt die `.sha256`-Datei (mit Basisnamen für direktes `sha256sum -c`), signiert die `.deb`-Datei direkt vor dem Release-Upload per `actions/attest@v4` (`push-to-registry: false`) als SLSA Build-Provenance-Attestation und veröffentlicht beide Assets mit Installationshinweis, `gh attestation verify`-Befehl, Link zur Attestation und automatisch generierten Release Notes (`--generate-notes`).
 
 ### Installation aus einem GitHub Release
 
 ```bash
-sha256sum -c merge-tracks_0.2.0-1_amd64.deb.sha256
-sudo apt install ./merge-tracks_0.2.0-1_amd64.deb
+sha256sum -c merge-tracks_<version>-1_amd64.deb.sha256
+# Optional (benötigt GitHub CLI "gh"): kryptografische Build-Herkunft prüfen (ab Releases nach v0.2.0)
+gh attestation verify merge-tracks_<version>-1_amd64.deb -R longliveenduro/merge-tracks
+sudo apt install ./merge-tracks_<version>-1_amd64.deb
+```
+
+#### Strengere Workflow-Prüfung (optional)
+
+Um neben der Sigstore-Signatur und dem Repository auch exakt den signierenden Workflow `.github/workflows/release.yml` zu pinnen (Standard-Prädikat: `https://slsa.dev/provenance/v1`):
+
+```bash
+gh attestation verify merge-tracks_<version>-1_amd64.deb \
+  -R longliveenduro/merge-tracks \
+  --signer-workflow longliveenduro/merge-tracks/.github/workflows/release.yml
 ```
