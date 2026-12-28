@@ -97,6 +97,22 @@
   <url type="contribute">https://github.com/longliveenduro/merge-tracks</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-28">
+      <description>
+        <p>First automated Ubuntu 26.04 LTS .deb release with persistent GUI inputs, polished GNOME Software metadata, and GUI bug fixes.</p>
+        <p xml:lang="de">Erstes automatisiertes Ubuntu-26.04-LTS-.deb-Release mit persistierten GUI-Eingaben, vervollständigten GNOME-Software-Metadaten und GUI-Fehlerbehebungen.</p>
+        <ul>
+          <li>Persist last-used GUI inputs and settings across sessions and reduce target path to its folder when switching audio directories</li>
+          <li xml:lang="de">Zuletzt verwendete GUI-Eingaben und Einstellungen sitzungsübergreifend speichern und Zielpfad beim Ordnerwechsel auf den Ordner reduzieren</li>
+          <li>Add light and dark Ubuntu 26.04 Wayland AppStream screenshots, improved GNOME Software metadata, and lowercase component ID with upgrade replacement</li>
+          <li xml:lang="de">Helle und dunkle Ubuntu-26.04-Wayland-Screenshots, vervollständigte GNOME-Software-Metadaten und kleingeschriebene Komponenten-ID mit Upgrade-Ersetzung</li>
+          <li>Fix GTK markup startup warning in the GUI preferences rows</li>
+          <li xml:lang="de">GTK-Markup-Startwarnung in den GUI-Einstellungszeilen behoben</li>
+          <li>Automate Ubuntu .deb package builds, SHA256 checksums, and GitHub Releases via GitHub Actions</li>
+          <li xml:lang="de">Ubuntu-.deb-Paketbau, SHA256-Prüfsummen und GitHub Releases per GitHub Actions automatisiert</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-26">
       <description>
         <p>First Ubuntu 26.04 LTS desktop release with CLI, native Wayland GUI, review editor, GNOME Keyring support, and export notifications.</p>

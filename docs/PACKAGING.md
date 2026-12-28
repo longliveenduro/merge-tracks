@@ -79,7 +79,7 @@ DEB_FILE="$(ls -1t target/debian/merge-tracks_*.deb | head -n 1)"
 ### Systemweit über `.deb` (empfohlen)
 
 ```bash
-sudo apt install ./target/debian/merge-tracks_0.1.0-1_amd64.deb
+sudo apt install ./target/debian/merge-tracks_0.2.0-1_amd64.deb
 ```
 
 Deinstallation:
