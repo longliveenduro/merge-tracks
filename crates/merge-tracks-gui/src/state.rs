@@ -10,16 +10,17 @@ use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use merge_tracks_core::config::{
-    DEFAULT_PROMPT_TEMPLATE, PausePolicy, PausePolicyOverrides, PromptOverrides,
+    DEFAULT_LLM_MODEL, DEFAULT_PROMPT_TEMPLATE, PausePolicy, PausePolicyOverrides, PromptOverrides,
     validate_prompt_template,
 };
 use merge_tracks_core::{
     AnalysisOutcome, AnalyzeRequest, ApiKey, AudioMetadata, Confidence, Config, ConfigOverrides,
     DiscoveryWarning, ExportProgress, GEMINI_API_KEY_ENV, InternalSplit, KeyringAvailability,
-    LlmOverrides, MergePlan, PipelineError, PipelineEvent, PipelineStage, PipelineWarning,
-    TrackInfo, TranscriptInput, UserConfigSource, discover_directory, format_pause_with_original,
-    is_google_doc_url, load_pipeline_config, parse_track_filename, reset_user_pause_policy,
-    save_user_pause_policy,
+    LlmConfig, LlmOverrides, MergePlan, PipelineError, PipelineEvent, PipelineStage,
+    PipelineWarning, TrackInfo, TranscriptInput, UserConfigSource, discover_directory,
+    format_pause_with_original, is_google_doc_url, load_pipeline_config, parse_track_filename,
+    reset_user_pause_policy, save_user_llm_model, save_user_pause_policy,
+    save_user_prompt_template,
 };
 
 pub use merge_tracks_core::read_env_api_key;
@@ -201,6 +202,9 @@ pub struct GuiSettings {
     pub llm_model: String,
     /// Optionaler Sitzungs-API-Schlüssel (ausschließlich im RAM, nie gespeichert/geloggt).
     pub session_api_key: String,
+    /// Die Ordnerkonfiguration setzt Prompt bzw. Modell abweichend vom Benutzerwert.
+    folder_sets_prompt: bool,
+    folder_sets_model: bool,
 }
 
 impl fmt::Debug for GuiSettings {
@@ -249,6 +253,8 @@ impl GuiSettings {
             user_pause_policy: config.pause_policy.clone(),
             llm_model: config.llm.model.clone(),
             session_api_key: String::new(),
+            folder_sets_prompt: false,
+            folder_sets_model: false,
         }
     }
 
@@ -263,6 +269,8 @@ impl GuiSettings {
         // Ohne Ordnerschicht neu lesen: Nur diese Werte werden später gespeichert.
         if let Ok(user_level) = load_pipeline_config(None, user_config, ConfigOverrides::default())
         {
+            self.folder_sets_prompt = config.prompt.template != user_level.prompt.template;
+            self.folder_sets_model = config.llm.model != user_level.llm.model;
             self.user_pause_policy = user_level.pause_policy;
         }
         self.prompt_template = config.prompt.template;
@@ -295,6 +303,40 @@ impl GuiSettings {
         self.user_pause_policy = PausePolicy::default();
         let path = user_config_target(user_config)?;
         reset_user_pause_policy(&path).map_err(|err| err.to_string())
+    }
+
+    /// Speichert ein gültiges Prompt-Template in der Benutzerkonfiguration.
+    ///
+    /// Setzt die Ordnerkonfiguration den Prompt, gelten Änderungen nur für die
+    /// Sitzung; das Zurücksetzen auf den Standard wirkt immer.
+    pub fn persist_prompt_template(&self, user_config: &UserConfigSource) -> Result<(), String> {
+        let is_reset = self.prompt_template == DEFAULT_PROMPT_TEMPLATE;
+        // Ungültige Zwischenstände beim Tippen zeigt die Live-Prüfung an.
+        if !is_reset
+            && (self.folder_sets_prompt || validate_prompt_live(&self.prompt_template).is_err())
+        {
+            return Ok(());
+        }
+        let path = user_config_target(user_config)?;
+        save_user_prompt_template(&path, &self.prompt_template).map_err(|err| err.to_string())
+    }
+
+    /// Speichert den Gemini-Modellnamen in der Benutzerkonfiguration.
+    ///
+    /// Für Ordnerkonfigurationen gilt dasselbe wie beim Prompt.
+    pub fn persist_llm_model(&self, user_config: &UserConfigSource) -> Result<(), String> {
+        let model = self.llm_model.trim();
+        let is_reset = model.is_empty() || model == DEFAULT_LLM_MODEL;
+        let candidate = LlmConfig {
+            model: model.to_owned(),
+            ..LlmConfig::default()
+        };
+        // Ungültige Namen meldet erst die Analyse.
+        if !is_reset && (self.folder_sets_model || candidate.validate().is_err()) {
+            return Ok(());
+        }
+        let path = user_config_target(user_config)?;
+        save_user_llm_model(&path, model).map_err(|err| err.to_string())
     }
 
     /// Liefert die klassifizierte Transcript-Quelle oder `None` bei leerem Feld.
@@ -1244,6 +1286,67 @@ mod tests {
 
         settings.reset_pause_defaults(&user_config).expect("reset");
         assert_eq!(restart(&user_config), PausePolicy::default());
+    }
+
+    #[test]
+    fn prompt_and_model_survive_restart_but_not_half_typed_values() {
+        let home = tempdir().expect("tempdir");
+        let user_config = UserConfigSource::Custom(home.path().join("config.toml"));
+        let (mut settings, _) = GuiSettings::load_initial(&user_config);
+
+        settings.prompt_template = "Eigener Prompt {{track_list}}".to_owned();
+        settings.llm_model = "gemini-neu".to_owned();
+        settings
+            .persist_prompt_template(&user_config)
+            .expect("prompt");
+        settings.persist_llm_model(&user_config).expect("model");
+
+        settings.prompt_template = "Eigener Prompt {{".to_owned();
+        settings.llm_model = "gemini neu".to_owned();
+        settings
+            .persist_prompt_template(&user_config)
+            .expect("skipped");
+        settings.persist_llm_model(&user_config).expect("skipped");
+
+        let (restarted, warning) = GuiSettings::load_initial(&user_config);
+        assert_eq!(warning, None);
+        assert_eq!(restarted.prompt_template, "Eigener Prompt {{track_list}}");
+        assert_eq!(restarted.llm_model, "gemini-neu");
+    }
+
+    #[test]
+    fn edits_of_folder_prompt_and_model_stay_in_the_session() {
+        let home = tempdir().expect("tempdir");
+        let path = home.path().join("config.toml");
+        fs::write(&path, "[prompt]\ntemplate = \"Mein Prompt\"\n").expect("user config");
+        let user_config = UserConfigSource::Custom(path);
+        let chapter = tempdir().expect("chapter");
+        fs::write(
+            chapter.path().join(".merge-tracks.toml"),
+            "[prompt]\ntemplate = \"Ordner\"\n[llm]\nmodel = \"gemini-ordner\"\n",
+        )
+        .expect("folder config");
+        let (mut settings, _) = GuiSettings::load_initial(&user_config);
+        settings
+            .apply_folder_defaults(chapter.path(), &user_config)
+            .expect("folder defaults");
+
+        settings.prompt_template.push_str(" geändert");
+        settings.llm_model.push_str("-geändert");
+        settings
+            .persist_prompt_template(&user_config)
+            .expect("prompt");
+        settings.persist_llm_model(&user_config).expect("model");
+        let (restarted, _) = GuiSettings::load_initial(&user_config);
+        assert_eq!(restarted.prompt_template, "Mein Prompt");
+        assert_eq!(restarted.llm_model, DEFAULT_LLM_MODEL);
+
+        settings.reset_prompt_default();
+        settings
+            .persist_prompt_template(&user_config)
+            .expect("reset");
+        let (restarted, _) = GuiSettings::load_initial(&user_config);
+        assert_eq!(restarted.prompt_template, DEFAULT_PROMPT_TEMPLATE);
     }
 
     #[test]

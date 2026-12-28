@@ -1,9 +1,10 @@
-//! Dauerhaftes Speichern von Einstellungen in der Benutzerkonfiguration (Issue #40).
+//! Dauerhaftes Speichern von Einstellungen in der Benutzerkonfiguration
+//! (Issues #40 und #41).
 //!
-//! Geändert wird ausschließlich der Abschnitt `[pause_policy]`; Kommentare,
-//! Formatierung und alle übrigen Abschnitte bleiben erhalten. Die Datei liegt
-//! unter `$XDG_CONFIG_HOME` bzw. `~/.config`, wird also von Paket-Updates nicht
-//! angefasst und gilt nach Neustarts und Versionswechseln weiter.
+//! Geändert werden ausschließlich `[pause_policy]`, `prompt.template` und
+//! `llm.model`; Kommentare, Formatierung und alle übrigen Werte bleiben erhalten.
+//! Die Datei liegt unter `$XDG_CONFIG_HOME` bzw. `~/.config`, wird also von
+//! Paket-Updates nicht angefasst und gilt nach Neustarts und Versionswechseln weiter.
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write as _};
@@ -12,7 +13,9 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 
-use crate::config::{Config, ConfigError, ConfigOverrides, PausePolicy};
+use crate::config::{
+    Config, ConfigError, ConfigOverrides, DEFAULT_LLM_MODEL, DEFAULT_PROMPT_TEMPLATE, PausePolicy,
+};
 
 const PAUSE_SECTION: &str = "pause_policy";
 
@@ -27,7 +30,7 @@ pub fn save_user_pause_policy(path: &Path, policy: &PausePolicy) -> Result<(), C
     let section = doc.entry(PAUSE_SECTION).or_insert_with(toml_edit::table);
     if let Some(table) = section.as_table_like_mut() {
         for (key, value) in pause_entries(policy) {
-            set_float(table, key, value);
+            set_value(table, key, Value::from(value));
         }
     }
     write_if_loadable(path, &current, &doc.to_string())
@@ -47,6 +50,58 @@ pub fn reset_user_pause_policy(path: &Path) -> Result<(), ConfigError> {
     write_if_loadable(path, &current, &doc.to_string())
 }
 
+/// Speichert das Prompt-Template in der Benutzerkonfiguration unter `path`.
+///
+/// Der Standard-Prompt wird nicht gespeichert, sondern der Eintrag entfernt,
+/// damit spätere Verbesserungen des Standards weiterhin wirken.
+pub fn save_user_prompt_template(path: &Path, template: &str) -> Result<(), ConfigError> {
+    let custom = (template != DEFAULT_PROMPT_TEMPLATE).then_some(template);
+    save_user_string(path, "prompt", "template", custom)
+}
+
+/// Speichert den Gemini-Modellnamen in der Benutzerkonfiguration unter `path`.
+///
+/// Ein leerer Name oder das Standardmodell entfernt den Eintrag, damit ein
+/// neueres Standardmodell später greift.
+pub fn save_user_llm_model(path: &Path, model: &str) -> Result<(), ConfigError> {
+    let model = model.trim();
+    let custom = (!model.is_empty() && model != DEFAULT_LLM_MODEL).then_some(model);
+    save_user_string(path, "llm", "model", custom)
+}
+
+/// Setzt `[section] key = value` bzw. entfernt den Schlüssel bei `None`.
+fn save_user_string(
+    path: &Path,
+    section: &str,
+    key: &str,
+    value: Option<&str>,
+) -> Result<(), ConfigError> {
+    let current = read_optional(path)?;
+    if current.is_none() && value.is_none() {
+        return Ok(());
+    }
+    let current = current.unwrap_or_default();
+    let mut doc = parse_document(path, &current)?;
+    match value {
+        Some(text) => set_in_section(&mut doc, section, key, Value::from(text)),
+        None => remove_from_section(&mut doc, section, key),
+    }
+    write_if_loadable(path, &current, &doc.to_string())
+}
+
+fn set_in_section(doc: &mut DocumentMut, section: &str, key: &str, value: Value) {
+    let item = doc.entry(section).or_insert_with(toml_edit::table);
+    if let Some(table) = item.as_table_like_mut() {
+        set_value(table, key, value);
+    }
+}
+
+fn remove_from_section(doc: &mut DocumentMut, section: &str, key: &str) {
+    if let Some(table) = doc.get_mut(section).and_then(Item::as_table_like_mut) {
+        table.remove(key);
+    }
+}
+
 fn pause_entries(policy: &PausePolicy) -> [(&'static str, f64); 6] {
     [
         ("after_title_sec", policy.after_title_sec),
@@ -58,7 +113,7 @@ fn pause_entries(policy: &PausePolicy) -> [(&'static str, f64); 6] {
     ]
 }
 
-fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> {
+pub(crate) fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> {
     match fs::read_to_string(path) {
         Ok(content) => Ok(Some(content)),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
@@ -76,14 +131,13 @@ fn parse_document(path: &Path, content: &str) -> Result<DocumentMut, ConfigError
     })
 }
 
-/// Setzt eine Zahl und behält den Kommentar hinter einem vorhandenen Wert bei.
-fn set_float(table: &mut dyn TableLike, key: &str, number: f64) {
+/// Setzt einen Wert und behält den Kommentar hinter einem vorhandenen Wert bei.
+fn set_value(table: &mut dyn TableLike, key: &str, mut value: Value) {
     if let Some(existing) = table.get_mut(key).and_then(Item::as_value_mut) {
-        let decor = existing.decor().clone();
-        *existing = Value::from(number);
-        *existing.decor_mut() = decor;
+        *value.decor_mut() = existing.decor().clone();
+        *existing = value;
     } else {
-        table.insert(key, toml_edit::value(number));
+        table.insert(key, Item::Value(value));
     }
 }
 
@@ -107,17 +161,26 @@ fn write_if_loadable(path: &Path, current: &str, updated: &str) -> Result<(), Co
 }
 
 /// Ersetzt die Datei in einem Schritt (Temp-Datei + Rename), damit ein Absturz
-/// keine halbe Konfiguration hinterlässt. Symlinks und Dateirechte bleiben erhalten.
-fn write_atomically(path: &Path, content: &str) -> std::io::Result<()> {
+/// keine halbe Datei hinterlässt. Symlinks und Dateirechte bleiben erhalten.
+pub(crate) fn write_atomically(path: &Path, content: &str) -> std::io::Result<()> {
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = parent_dir(&target);
-    fs::create_dir_all(dir)?;
+    create_private_dirs(dir)?;
     let mut temp = NamedTempFile::new_in(dir)?;
     temp.write_all(content.as_bytes())?;
     keep_permissions(&target, temp.as_file())?;
     temp.as_file().sync_all()?;
     temp.persist(&target).map_err(|err| err.error)?;
     Ok(())
+}
+
+/// Legt fehlende Verzeichnisse nur für den Nutzer lesbar an (XDG-Vorgabe `0700`).
+fn create_private_dirs(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
 }
 
 /// Verzeichnis der Zieldatei; ein bloßer Dateiname liegt in `.`.
@@ -256,6 +319,54 @@ max_pause_sec = 4.0
         let config = reload(&path);
         assert_eq!(config.pause_policy, PausePolicy::default());
         assert_eq!(config.llm.model, "gemini-x");
+    }
+
+    #[test]
+    fn prompt_template_is_stored_only_when_customized() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        save_user_prompt_template(&path, DEFAULT_PROMPT_TEMPLATE).expect("default");
+        assert!(!path.exists(), "der Standard braucht keine Datei");
+
+        let custom = "Eigener Prompt\n\"{{track_list}}\" mit \\ und \"\"\" drin\n";
+        save_user_prompt_template(&path, custom).expect("save");
+        assert_eq!(reload(&path).prompt.template, custom);
+
+        save_user_prompt_template(&path, DEFAULT_PROMPT_TEMPLATE).expect("reset");
+        assert_eq!(reload(&path).prompt.template, DEFAULT_PROMPT_TEMPLATE);
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("template"), "{text}");
+    }
+
+    #[test]
+    fn llm_model_is_stored_next_to_foreign_values_until_default() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let original = "[llm]\nmodel = \"gemini-alt\" # Test\nmax_retries = 1\n";
+        fs::write(&path, original).expect("write");
+
+        save_user_llm_model(&path, " gemini-neu ").expect("save");
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(text.contains("model = \"gemini-neu\" # Test"), "{text}");
+
+        for reset in [DEFAULT_LLM_MODEL, ""] {
+            save_user_llm_model(&path, "gemini-x").expect("save");
+            save_user_llm_model(&path, reset).expect("reset");
+            assert_eq!(reload(&path).llm.model, DEFAULT_LLM_MODEL);
+            assert_eq!(reload(&path).llm.max_retries, 1);
+        }
+    }
+
+    #[test]
+    fn invalid_prompt_leaves_file_untouched() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let err = save_user_prompt_template(&path, "{{unbekannt}}").expect_err("placeholder");
+        assert!(
+            matches!(err, ConfigError::UnknownPlaceholder { .. }),
+            "{err}"
+        );
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]
