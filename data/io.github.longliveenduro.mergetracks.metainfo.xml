@@ -97,6 +97,18 @@
   <url type="contribute">https://github.com/longliveenduro/merge-tracks</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.1" date="2026-12-28">
+      <description>
+        <p>Supply-chain security release adding cryptographic GitHub Build-Provenance Attestations (SLSA) for Ubuntu 26.04 LTS .deb packages.</p>
+        <p xml:lang="de">Supply-Chain-Sicherheits-Release mit kryptografischen GitHub Build-Provenance-Attestations (SLSA) für Ubuntu-26.04-LTS-.deb-Pakete.</p>
+        <ul>
+          <li>Generate SLSA build provenance attestations via actions/attest for published .deb packages</li>
+          <li xml:lang="de">SLSA-Build-Provenance-Attestations per actions/attest für veröffentlichte .deb-Pakete erzeugen</li>
+          <li>Include gh attestation verify commands and attestation links in GitHub Release notes and packaging documentation</li>
+          <li xml:lang="de">gh-attestation-verify-Befehle und Attestation-Links in GitHub-Release-Notes und Paketierungsdokumentation ergänzt</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-28">
       <description>
         <p>First automated Ubuntu 26.04 LTS .deb release with persistent GUI inputs, polished GNOME Software metadata, and GUI bug fixes.</p>
