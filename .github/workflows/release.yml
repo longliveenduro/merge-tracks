@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]*.*.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-version:
+    name: Version & Metadaten prüfen
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      debian_upstream_version: ${{ steps.version.outputs.debian_upstream_version }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v7
+
+      - name: Versionskonsistenz zwischen Tag, Cargo.toml und Metainfo prüfen
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: ./scripts/verify-release-version.sh "${RELEASE_TAG}" --github-output "${GITHUB_OUTPUT}"
+
+      - name: Desktop-Validierungswerkzeuge installieren
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream
+
+      - name: .desktop-Datei und AppStream-Metadaten validieren
+        run: |
+          desktop-file-validate data/io.github.longliveenduro.mergetracks.desktop
+          appstreamcli validate --pedantic --strict --no-net data/io.github.longliveenduro.mergetracks.metainfo.xml
+
+  ci:
+    name: CI-Qualitäts-Gates
+    needs: verify-version
+    uses: ./.github/workflows/ci.yml
+    with:
+      skip_coverage: true
+      skip_packaging: true
+    permissions:
+      contents: read
+
+  release:
+    name: .deb bauen, prüfen & GitHub Release veröffentlichen
+    needs: [verify-version, ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v7
+
+      - name: Rust-Toolchain einrichten
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust-Cache laden
+        uses: Swatinem/rust-cache@v2
+
+      - name: Desktop-Validierungs- und Build-Abhängigkeiten installieren
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream libgtk-4-dev libadwaita-1-dev pkg-config
+
+      - name: cargo-deb installieren
+        uses: taiki-e/install-action@cargo-deb
+
+      - name: Release-Binaries bauen und .deb-Paket erzeugen
+        run: |
+          rm -rf target/debian
+          cargo build --release --locked -p merge-tracks-cli -p merge-tracks-gui
+          cargo deb -p merge-tracks-gui --no-build
+
+      - name: .deb-Paket prüfen und SHA256-Prüfsumme erzeugen
+        id: package
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-version.outputs.version }}
+        run: |
+          shopt -s nullglob
+          DEB_FILES=(target/debian/merge-tracks_*.deb)
+          if [[ "${#DEB_FILES[@]}" -ne 1 ]]; then
+            echo "Fehler: Erwartet genau eine .deb-Datei in target/debian/, gefunden: ${#DEB_FILES[@]}" >&2
+            printf '%s\n' "${DEB_FILES[@]}" >&2
+            exit 1
+          fi
+          DEB_FILE="${DEB_FILES[0]}"
+          ./scripts/verify-deb.sh "${DEB_FILE}" --expected-version "${EXPECTED_VERSION}"
+          DEB_DIR="$(dirname "${DEB_FILE}")"
+          DEB_NAME="$(basename "${DEB_FILE}")"
+          SHA_NAME="${DEB_NAME}.sha256"
+          SHA_FILE="${DEB_DIR}/${SHA_NAME}"
+          (
+            cd "${DEB_DIR}"
+            sha256sum "${DEB_NAME}" > "${SHA_NAME}"
+            sha256sum -c "${SHA_NAME}"
+          )
+          SHA256_VALUE="$(awk '{print $1}' "${SHA_FILE}")"
+          {
+            echo "deb_file=${DEB_FILE}"
+            echo "deb_name=${DEB_NAME}"
+            echo "sha_file=${SHA_FILE}"
+            echo "sha_name=${SHA_NAME}"
+            echo "sha256=${SHA256_VALUE}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: GitHub Release erstellen und Assets hochladen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          IS_PRERELEASE: ${{ needs.verify-version.outputs.is_prerelease }}
+          DEB_FILE: ${{ steps.package.outputs.deb_file }}
+          DEB_NAME: ${{ steps.package.outputs.deb_name }}
+          SHA_FILE: ${{ steps.package.outputs.sha_file }}
+          SHA_NAME: ${{ steps.package.outputs.sha_name }}
+          SHA256_VALUE: ${{ steps.package.outputs.sha256 }}
+        run: |
+          INSTALL_NOTES="$(printf '%s\n' \
+            '## Installation (Ubuntu 26.04 LTS, amd64 / Wayland)' \
+            '' \
+            '```bash' \
+            "sha256sum -c ${SHA_NAME}" \
+            "sudo apt install ./${DEB_NAME}" \
+            '```' \
+            '' \
+            "**SHA256 (\`${DEB_NAME}\`):** \`${SHA256_VALUE}\`")"
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release '${RELEASE_TAG}' existiert bereits – aktualisiere Assets."
+            gh release upload "${RELEASE_TAG}" "${DEB_FILE}" "${SHA_FILE}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+            IS_DRAFT="$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft -q '.isDraft')"
+            if [[ "${IS_DRAFT}" == "true" ]]; then
+              gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false
+            fi
+          else
+            EXTRA_ARGS=()
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "${RELEASE_TAG}" "${DEB_FILE}" "${SHA_FILE}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --verify-tag \
+              --title "merge-tracks ${RELEASE_TAG}" \
+              --generate-notes \
+              --notes "${INSTALL_NOTES}" \
+              "${EXTRA_ARGS[@]}"
+          fi

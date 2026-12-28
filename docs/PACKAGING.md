@@ -67,13 +67,10 @@ Das Skript prüft `.desktop` (`desktop-file-validate`) und AppStream (`appstream
 
 ```bash
 DEB_FILE="$(ls -1t target/debian/merge-tracks_*.deb | head -n 1)"
-TMP_DIR="$(mktemp -d)"
-dpkg-deb -x "${DEB_FILE}" "${TMP_DIR}"
-appstreamcli validate-tree --no-net "${TMP_DIR}"
-rm -rf "${TMP_DIR}"
+./scripts/verify-deb.sh "${DEB_FILE}"
 ```
 
-*(In `.github/workflows/ci.yml` erzeugt der Job `packaging` dieses `.deb`-Paket automatisch bei jedem Push/PR und lädt es als Build-Artefakt `merge-tracks-deb-ubuntu` hoch.)*
+*(In `.github/workflows/ci.yml` prüft der Job `packaging` zusätzlich die Release-Skripte via `./scripts/test-release-scripts.sh`, erzeugt das `.deb`-Paket automatisch bei jedem Push/PR, validiert es mit `./scripts/verify-deb.sh` und lädt es als Build-Artefakt `merge-tracks-deb-ubuntu` hoch.)*
 
 ---
 
@@ -101,4 +98,46 @@ Installiert beide Binaries, `.desktop`-Datei (mit absolutem `Exec`-Pfad), SVG-Ic
 
 ```bash
 ./scripts/uninstall-desktop.sh
+```
+
+---
+
+## 6. Automatisierter GitHub-Release-Prozess
+
+Der Workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml) erstellt beim Push eines Versions-Tags automatisch ein GitHub Release inklusive `.deb`-Paket und `.sha256`-Prüfsumme.
+
+- **Unterstützte Tags:** Sowohl `v*`-Tags (z. B. `v0.2.0`, `v0.2.0-rc.1`) als auch SemVer-Tags ohne führendes `v` (z. B. `0.2.0`, `0.2.0-rc.1`). Pre-Release-Tags (mit `-`, z. B. `-alpha.1`, `-rc.1`) werden automatisch als GitHub Pre-Release (`--prerelease`) veröffentlicht.
+- **Kein Draft-Umweg:** Nach bestandenen Prüfungen wird das Release direkt veröffentlicht; ein erneuter Workflow-Lauf auf demselben Tag aktualisiert die Assets idempotent (`--clobber`).
+
+### Checkliste vor dem Release
+
+1. `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml) auf die neue SemVer-Version erhöhen (alle Workspace-Member erben `version.workspace = true`).
+2. `Cargo.lock` aktualisieren (z. B. `cargo check --workspace`).
+3. Neuen `<release version="0.2.0" date="YYYY-MM-DD">`-Eintrag als **obersten** (neuesten) Eintrag in [`data/io.github.longliveenduro.mergetracks.metainfo.xml`](../data/io.github.longliveenduro.mergetracks.metainfo.xml) ergänzen.
+4. Änderungen per Pull Request nach `main` mergen.
+5. Versionskonsistenz vor dem Taggen lokal prüfen:
+
+```bash
+./scripts/verify-release-version.sh v0.2.0
+```
+
+6. Annotiertes Tag auf `main` setzen und pushen:
+
+```bash
+git checkout main && git pull --ff-only origin main
+git tag -a v0.2.0 -m "Release v0.2.0"
+git push origin v0.2.0
+```
+
+### Pipeline-Stufen (`release.yml`)
+
+1. **`verify-version`:** Prüft Tag-Format, Konsistenz zwischen Tag, `Cargo.toml` (Workspace & Member) und dem neuesten `<release>`-Eintrag in der AppStream-Metainfo via `./scripts/verify-release-version.sh` sowie `desktop-file-validate` und `appstreamcli validate --pedantic --strict --no-net`.
+2. **`ci`:** Ruft [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) via `workflow_call` auf und führt die vollständigen Qualitäts-Gates aus (`fmt`, `clippy`, `test`, `gui`, `complexity` / `lizard CCN <= 8`; `coverage` und doppeltes `packaging` werden übersprungen).
+3. **`release`:** Baut die Release-Binaries mit `cargo build --release --locked`, erzeugt das `.deb`-Paket via `cargo-deb`, prüft es inklusive Version und Dateibaum (`./scripts/verify-deb.sh --expected-version`), erzeugt die `.sha256`-Datei (mit Basisnamen für direktes `sha256sum -c`) und veröffentlicht beide Assets mit Installationshinweis + automatisch generierten Release Notes (`--generate-notes`).
+
+### Installation aus einem GitHub Release
+
+```bash
+sha256sum -c merge-tracks_0.2.0-1_amd64.deb.sha256
+sudo apt install ./merge-tracks_0.2.0-1_amd64.deb
 ```
