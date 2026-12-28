@@ -21,12 +21,17 @@ if ! command -v cargo-deb >/dev/null 2>&1; then
     exit 1
 fi
 
+rm -rf target/debian
 cargo build --release -p merge-tracks-cli -p merge-tracks-gui
 cargo deb -p merge-tracks-gui --no-build
 
 DEB_FILE="$(ls -1t target/debian/merge-tracks_*.deb | head -n 1)"
 echo ""
 echo "Paket erstellt: ${DEB_FILE}"
-if command -v dpkg-deb >/dev/null 2>&1; then
+if command -v dpkg-deb >/dev/null 2>&1 \
+    && command -v desktop-file-validate >/dev/null 2>&1 \
+    && command -v appstreamcli >/dev/null 2>&1; then
+    "${SCRIPT_DIR}/verify-deb.sh" "${DEB_FILE}" --skip-source-metadata
+elif command -v dpkg-deb >/dev/null 2>&1; then
     dpkg-deb --info "${DEB_FILE}"
 fi

@@ -5,13 +5,23 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      skip_coverage:
+        description: "Coverage-Job überspringen (z. B. beim Release-Workflow)"
+        type: boolean
+        default: false
+      skip_packaging:
+        description: "Packaging-Job überspringen (z. B. beim Release-Workflow)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -128,6 +138,7 @@ jobs:
 
   coverage:
     name: Testabdeckung (merge-tracks-core)
+    if: ${{ !inputs.skip_coverage }}
     runs-on: ubuntu-latest
     steps:
       - name: Repository auschecken
@@ -164,6 +175,7 @@ jobs:
 
   packaging:
     name: Desktop-Metadaten & .deb-Paket (Ubuntu)
+    if: ${{ !inputs.skip_packaging }}
     runs-on: ubuntu-latest
     steps:
       - name: Repository auschecken
@@ -186,42 +198,28 @@ jobs:
       - name: AppStream-Metadaten validieren
         run: appstreamcli validate --pedantic --strict --no-net data/io.github.longliveenduro.mergetracks.metainfo.xml
 
+      - name: Release-Skripte und Versionskonsistenz testen
+        run: ./scripts/test-release-scripts.sh
+
       - name: cargo-deb installieren
         uses: taiki-e/install-action@cargo-deb
 
       - name: Release-Binaries bauen und .deb-Paket erzeugen
         run: |
+          rm -rf target/debian
           cargo build --release -p merge-tracks-cli -p merge-tracks-gui
           cargo deb -p merge-tracks-gui --no-build
 
       - name: .deb-Inhalt, Abhängigkeiten und Dateibaum prüfen
         run: |
-          DEB_FILE="$(ls -1t target/debian/merge-tracks_*.deb | head -n 1)"
-          INFO="$(dpkg-deb --info "${DEB_FILE}")"
-          CONTENTS="$(dpkg-deb --contents "${DEB_FILE}")"
-          echo "${INFO}"
-          echo "${CONTENTS}"
-          for expected in \
-            "Package: merge-tracks" \
-            "ffmpeg" \
-            "libgtk-4-1" \
-            "libadwaita-1-0" \
-            "gnome-keyring"; do
-            echo "${INFO}" | grep -q "${expected}" || { echo "Fehlend in .deb-Info: ${expected}"; exit 1; }
-          done
-          for expected in \
-            "./usr/bin/merge-tracks" \
-            "./usr/bin/merge-tracks-gui" \
-            "./usr/share/applications/io.github.longliveenduro.mergetracks.desktop" \
-            "./usr/share/metainfo/io.github.longliveenduro.mergetracks.metainfo.xml" \
-            "./usr/share/icons/hicolor/scalable/apps/io.github.longliveenduro.mergetracks.svg" \
-            "./usr/share/icons/hicolor/symbolic/apps/io.github.longliveenduro.mergetracks-symbolic.svg"; do
-            echo "${CONTENTS}" | grep -qF "${expected}" || { echo "Fehlend im .deb-Inhalt: ${expected}"; exit 1; }
-          done
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "${TMP_DIR}"' EXIT
-          dpkg-deb -x "${DEB_FILE}" "${TMP_DIR}"
-          appstreamcli validate-tree --no-net "${TMP_DIR}"
+          shopt -s nullglob
+          DEB_FILES=(target/debian/merge-tracks_*.deb)
+          if [[ "${#DEB_FILES[@]}" -ne 1 ]]; then
+            echo "Fehler: Erwartet genau eine .deb-Datei in target/debian/, gefunden: ${#DEB_FILES[@]}" >&2
+            printf '%s\n' "${DEB_FILES[@]}" >&2
+            exit 1
+          fi
+          ./scripts/verify-deb.sh "${DEB_FILES[0]}" --skip-source-metadata
 
       - name: .deb-Paket als Artefakt hochladen
         uses: actions/upload-artifact@v7
