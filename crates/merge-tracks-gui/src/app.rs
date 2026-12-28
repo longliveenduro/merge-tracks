@@ -921,14 +921,13 @@ impl App {
     fn select_audio_dir(&mut self, dir: PathBuf) {
         match self
             .settings
-            .apply_folder_defaults(&dir, &UserConfigSource::SystemDefault)
+            .select_audio_dir(dir, &UserConfigSource::SystemDefault)
         {
             Ok(()) => self.pause_save_error = None,
             Err(err) => {
                 self.last_error = Some(("Ordner-Konfiguration fehlerhaft".to_owned(), err));
             }
         }
-        self.settings.audio_dir = Some(dir);
         self.prompt_error = validate_prompt_live(&self.settings.prompt_template).err();
         self.refresh_discovery();
     }
