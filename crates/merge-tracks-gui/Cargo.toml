@@ -41,10 +41,10 @@ Desktop-Benachrichtigungen und sicherer API-Key-Speicherung im GNOME Keyring."""
 assets = [
     ["target/release/merge-tracks-gui", "usr/bin/merge-tracks-gui", "755"],
     ["target/release/merge-tracks", "usr/bin/merge-tracks", "755"],
-    ["../../data/io.github.longliveenduro.MergeTracks.desktop", "usr/share/applications/io.github.longliveenduro.MergeTracks.desktop", "644"],
-    ["../../data/io.github.longliveenduro.MergeTracks.metainfo.xml", "usr/share/metainfo/io.github.longliveenduro.MergeTracks.metainfo.xml", "644"],
-    ["../../data/icons/hicolor/scalable/apps/io.github.longliveenduro.MergeTracks.svg", "usr/share/icons/hicolor/scalable/apps/io.github.longliveenduro.MergeTracks.svg", "644"],
-    ["../../data/icons/hicolor/symbolic/apps/io.github.longliveenduro.MergeTracks-symbolic.svg", "usr/share/icons/hicolor/symbolic/apps/io.github.longliveenduro.MergeTracks-symbolic.svg", "644"],
+    ["../../data/io.github.longliveenduro.mergetracks.desktop", "usr/share/applications/io.github.longliveenduro.mergetracks.desktop", "644"],
+    ["../../data/io.github.longliveenduro.mergetracks.metainfo.xml", "usr/share/metainfo/io.github.longliveenduro.mergetracks.metainfo.xml", "644"],
+    ["../../data/icons/hicolor/scalable/apps/io.github.longliveenduro.mergetracks.svg", "usr/share/icons/hicolor/scalable/apps/io.github.longliveenduro.mergetracks.svg", "644"],
+    ["../../data/icons/hicolor/symbolic/apps/io.github.longliveenduro.mergetracks-symbolic.svg", "usr/share/icons/hicolor/symbolic/apps/io.github.longliveenduro.mergetracks-symbolic.svg", "644"],
     ["../../Readme.md", "usr/share/doc/merge-tracks/Readme.md", "644"],
     ["../../docs/PACKAGING.md", "usr/share/doc/merge-tracks/PACKAGING.md", "644"],
 ]

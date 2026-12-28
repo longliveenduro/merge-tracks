@@ -3,7 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-APP_ID="io.github.longliveenduro.MergeTracks"
+APP_ID="io.github.longliveenduro.mergetracks"
+LEGACY_APP_ID="io.github.longliveenduro.MergeTracks"
 PREFIX="${PREFIX:-${HOME}/.local}"
 NO_BUILD=0
 
@@ -32,6 +33,13 @@ fi
 
 install -Dm755 "target/release/merge-tracks" "${PREFIX}/bin/merge-tracks"
 install -Dm755 "target/release/merge-tracks-gui" "${PREFIX}/bin/merge-tracks-gui"
+
+# Ältere v0.1.0-Dateien mit Großschreibung bereinigen, um doppelte Starter zu vermeiden.
+rm -f \
+    "${PREFIX}/share/applications/${LEGACY_APP_ID}.desktop" \
+    "${PREFIX}/share/icons/hicolor/scalable/apps/${LEGACY_APP_ID}.svg" \
+    "${PREFIX}/share/icons/hicolor/symbolic/apps/${LEGACY_APP_ID}-symbolic.svg" \
+    "${PREFIX}/share/metainfo/${LEGACY_APP_ID}.metainfo.xml"
 
 DESKTOP_DEST="${PREFIX}/share/applications/${APP_ID}.desktop"
 install -Dm644 "data/${APP_ID}.desktop" "${DESKTOP_DEST}"

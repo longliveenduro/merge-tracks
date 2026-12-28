@@ -15,7 +15,7 @@ use relm4::RelmApp;
 use tracing_subscriber::EnvFilter;
 
 /// Eindeutige Application-ID für Wayland/GNOME-Desktop-Integration.
-pub const APP_ID: &str = "io.github.longliveenduro.MergeTracks";
+pub const APP_ID: &str = "io.github.longliveenduro.mergetracks";
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env()
