@@ -1031,7 +1031,7 @@ async fn send_callback_outcome_html(
                 stream,
                 "400 Bad Request",
                 "Anmeldung nicht abgeschlossen",
-                "Die Google-OAuth2-Anmeldung konnte nicht bestätigt werden. Bitte im Terminal die Fehlermeldung prüfen.",
+                "Die Google-OAuth2-Anmeldung konnte nicht bestätigt werden. Bitte die Fehlermeldung in merge-tracks prüfen.",
             )
             .await;
         }

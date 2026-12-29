@@ -20,6 +20,9 @@ use relm4::{
 use crate::about;
 use crate::audio_preview::AudioPreviewPlayer;
 use crate::dialogs;
+use crate::google_oauth_state::{
+    GoogleOAuthLoginSource, GoogleOAuthState, OAuthLoginUrl, read_env_masked_client_id,
+};
 use crate::input_memory::InputMemory;
 use crate::notifications;
 use crate::review_state::{MetadataField, NewSplitDraft, PreviewKey, PreviewUiState, ReviewState};
@@ -31,7 +34,8 @@ use crate::state::{
 };
 use crate::ui_sections::{APP_CSS, ConfigViewState, GuiSections, LlmViewState};
 use crate::worker::{
-    AnalysisJob, ExportJob, PipelineWorker, PreviewJob, WorkerInput, WorkerOutput,
+    AnalysisJob, ExportJob, GoogleOAuthLoginJob, PipelineWorker, PreviewJob, WorkerInput,
+    WorkerOutput,
 };
 
 /// Nachrichten zum Öffnen nativer `xdg-desktop-portal`-Dialoge.
@@ -51,6 +55,8 @@ pub enum DialogMsg {
     LoadPlan,
     /// Öffnet die Cover-Auswahl für den aktiven Review-Plan.
     ReviewCover,
+    /// Öffnet die JSON-Dateiauswahl für Google-Docs-OAuth2-Client-Credentials.
+    GoogleOAuthCredentials,
     /// Öffnet den „Über merge-tracks“-Dialog (Version, Lizenz, Links, Debug-Infos).
     About,
 }
@@ -219,6 +225,36 @@ pub enum ActionMsg {
     Notice(NoticeMsg),
 }
 
+/// Nachrichten für die optionale Google-Docs-OAuth2-Verwaltung.
+#[derive(Debug, Clone)]
+pub enum GoogleOAuthMsg {
+    /// Fragt den passiven Keyring-Status erneut ab (ohne Entsperr-Dialog).
+    RefreshStatus,
+    /// Entsperrt den System-Keyring auf ausdrücklichen Nutzerwunsch und lädt die Zusammenfassung.
+    UnlockAndLoadStatus,
+    /// Startet Re-Login (bei gespeicherten/Env-Credentials) oder öffnet die JSON-Auswahl.
+    StartPrimaryLogin,
+    /// Vom Nutzer gewählte `client_secret_*.json`-Datei.
+    CredentialsFileSelected(PathBuf),
+    /// Bricht einen laufenden Loopback-Login sofort ab.
+    CancelLogin,
+    /// Öffnet die laufende Login-URL erneut über das Desktop-Portal.
+    OpenPendingUrlInBrowser,
+    /// Kopiert die laufende Login-URL in die Zwischenablage.
+    CopyPendingUrl,
+    /// Das Desktop-Portal konnte die Login-URL nicht automatisch öffnen.
+    BrowserLaunchFailed {
+        /// Zugehörige Anfrage-ID.
+        request_id: u64,
+        /// Fehlermeldung.
+        detail: String,
+    },
+    /// Öffnet den Bestätigungsdialog zum Abmelden.
+    RequestLogout,
+    /// Nutzer hat die Abmeldung bestätigt.
+    ConfirmLogout,
+}
+
 /// Oberste MVU-Nachricht des Hauptfensters.
 #[derive(Debug)]
 pub enum AppMsg {
@@ -230,6 +266,8 @@ pub enum AppMsg {
     Action(ActionMsg),
     /// Bearbeitung oder Audio-Vorschau im Review-Editor.
     Review(ReviewMsg),
+    /// Google-Docs-OAuth2-Steuerung (Login, Status, Logout).
+    GoogleOAuth(GoogleOAuthMsg),
     /// Rückmeldung aus dem asynchronen Hintergrund-Worker.
     Worker(WorkerOutput),
 }
@@ -270,6 +308,7 @@ pub struct App {
     drag_active: bool,
     keyring_availability: Option<KeyringAvailability>,
     keyring_busy: bool,
+    google_oauth: GoogleOAuthState,
 }
 
 #[relm4::component(pub)]
@@ -420,6 +459,7 @@ impl SimpleComponent for App {
             model.show_toast(&notice);
         }
         model.worker.emit(WorkerInput::CheckKeyring);
+        model.worker.emit(WorkerInput::CheckGoogleOAuth);
         model.sync_all_sections(&sender);
         ComponentParts { model, widgets }
     }
@@ -430,6 +470,9 @@ impl SimpleComponent for App {
             AppMsg::Input(input_msg) => self.handle_input(input_msg),
             AppMsg::Action(action_msg) => self.handle_action(action_msg, sender.clone()),
             AppMsg::Review(review_msg) => self.handle_review_msg(review_msg),
+            AppMsg::GoogleOAuth(oauth_msg) => {
+                self.handle_google_oauth_msg(oauth_msg, sender.clone())
+            }
             AppMsg::Worker(output) => self.handle_worker_output(output, &sender),
         }
         self.remember_inputs();
@@ -484,6 +527,7 @@ impl App {
             drag_active: false,
             keyring_availability: None,
             keyring_busy: false,
+            google_oauth: GoogleOAuthState::new(read_env_masked_client_id()),
         }
     }
 
@@ -492,7 +536,10 @@ impl App {
     }
 
     fn can_start_analysis(&self) -> bool {
-        !self.is_busy() && !self.keyring_busy && self.settings.audio_dir.is_some()
+        !self.is_busy()
+            && !self.keyring_busy
+            && !self.google_oauth.is_busy()
+            && self.settings.audio_dir.is_some()
     }
 
     fn can_export(&self) -> bool {
@@ -558,6 +605,9 @@ impl App {
             }
             DialogMsg::ReviewCover => {
                 dialogs::choose_review_cover_file(&self.window, initial_dir, sender);
+            }
+            DialogMsg::GoogleOAuthCredentials => {
+                dialogs::choose_google_oauth_credentials_file(&self.window, initial_dir, sender);
             }
             _ => {}
         }
@@ -810,7 +860,7 @@ impl App {
     }
 
     fn handle_worker_output(&mut self, output: WorkerOutput, sender: &ComponentSender<App>) {
-        if self.handle_keyring_output(&output) {
+        if self.handle_credential_output(&output, sender) {
             return;
         }
         match output {
@@ -895,6 +945,249 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    fn handle_credential_output(
+        &mut self,
+        output: &WorkerOutput,
+        sender: &ComponentSender<App>,
+    ) -> bool {
+        self.handle_keyring_output(output) || self.handle_google_oauth_output(output, sender)
+    }
+
+    fn handle_google_oauth_msg(&mut self, msg: GoogleOAuthMsg, sender: ComponentSender<Self>) {
+        match msg {
+            GoogleOAuthMsg::RefreshStatus => self.worker.emit(WorkerInput::CheckGoogleOAuth),
+            GoogleOAuthMsg::UnlockAndLoadStatus => {
+                self.worker.emit(WorkerInput::UnlockAndLoadGoogleOAuth);
+            }
+            GoogleOAuthMsg::StartPrimaryLogin => self.handle_oauth_primary_login(sender),
+            GoogleOAuthMsg::CredentialsFileSelected(path) => {
+                self.start_google_oauth_login(GoogleOAuthLoginSource::CredentialsFile(path));
+            }
+            GoogleOAuthMsg::CancelLogin => self.worker.emit(WorkerInput::CancelGoogleOAuthLogin),
+            other => self.handle_oauth_url_or_logout_msg(other, sender),
+        }
+    }
+
+    fn handle_oauth_url_or_logout_msg(
+        &mut self,
+        msg: GoogleOAuthMsg,
+        sender: ComponentSender<Self>,
+    ) {
+        match msg {
+            GoogleOAuthMsg::OpenPendingUrlInBrowser => self.open_pending_oauth_url(sender),
+            GoogleOAuthMsg::CopyPendingUrl => self.copy_pending_oauth_url(),
+            GoogleOAuthMsg::BrowserLaunchFailed { request_id, detail } => {
+                let _ = self
+                    .google_oauth
+                    .set_browser_launch_error(request_id, detail);
+            }
+            GoogleOAuthMsg::RequestLogout => self.request_google_oauth_logout(sender),
+            GoogleOAuthMsg::ConfirmLogout => self.start_google_oauth_logout(),
+            _ => {}
+        }
+    }
+
+    fn handle_oauth_primary_login(&mut self, sender: ComponentSender<Self>) {
+        if self.google_oauth.can_relogin_without_file() {
+            self.start_google_oauth_login(GoogleOAuthLoginSource::StoredOrEnv);
+        } else {
+            self.handle_dialog(DialogMsg::GoogleOAuthCredentials, sender);
+        }
+    }
+
+    fn start_google_oauth_login(&mut self, source: GoogleOAuthLoginSource) {
+        if !self.google_oauth.can_start_login(self.is_busy()) {
+            return;
+        }
+        let request_id = self.google_oauth.begin_login();
+        self.last_error = None;
+        self.worker
+            .emit(WorkerInput::StartGoogleOAuthLogin(Box::new(
+                GoogleOAuthLoginJob { request_id, source },
+            )));
+    }
+
+    fn open_pending_oauth_url(&mut self, sender: ComponentSender<Self>) {
+        let Some(request_id) = self.google_oauth.active_login_request_id() else {
+            return;
+        };
+        let Some(url) = self.google_oauth.active_auth_url().map(str::to_owned) else {
+            return;
+        };
+        dialogs::open_external_uri(&self.window, &url, request_id, sender);
+    }
+
+    fn copy_pending_oauth_url(&self) {
+        if let Some(url) = self.google_oauth.active_auth_url() {
+            self.window.clipboard().set_text(url);
+            self.show_toast("Login-URL in die Zwischenablage kopiert.");
+        }
+    }
+
+    fn request_google_oauth_logout(&self, sender: ComponentSender<Self>) {
+        if !self.google_oauth.can_logout(self.is_busy()) {
+            return;
+        }
+        let masked_id = self
+            .google_oauth
+            .summary
+            .as_ref()
+            .map(|summary| summary.masked_client_id.as_str());
+        dialogs::confirm_google_oauth_logout_dialog(&self.window, masked_id, sender);
+    }
+
+    fn start_google_oauth_logout(&mut self) {
+        if !self.google_oauth.can_logout(self.is_busy()) {
+            return;
+        }
+        self.google_oauth.begin_logout();
+        self.last_error = None;
+        self.worker.emit(WorkerInput::LogoutGoogleOAuth);
+    }
+
+    fn handle_google_oauth_output(
+        &mut self,
+        output: &WorkerOutput,
+        sender: &ComponentSender<App>,
+    ) -> bool {
+        match output {
+            WorkerOutput::GoogleOAuthChecked {
+                availability,
+                summary,
+                corrupt_note,
+            } => self.finish_oauth_checked(
+                availability.clone(),
+                summary.clone(),
+                corrupt_note.clone(),
+            ),
+            WorkerOutput::GoogleOAuthUnlockDismissed => {
+                self.show_toast("Keyring-Entsperren abgebrochen.");
+            }
+            WorkerOutput::GoogleOAuthAuthUrl { request_id, url } => {
+                self.finish_oauth_auth_url(*request_id, url, sender);
+            }
+            WorkerOutput::GoogleOAuthLoggedIn {
+                request_id,
+                summary,
+            } => self.finish_oauth_logged_in(*request_id, summary.clone()),
+            other => return self.handle_google_oauth_terminal_output(other),
+        }
+        true
+    }
+
+    fn handle_google_oauth_terminal_output(&mut self, output: &WorkerOutput) -> bool {
+        match output {
+            WorkerOutput::GoogleOAuthLoginCancelled { request_id } => {
+                if self.google_oauth.finish_login_cancelled(*request_id) {
+                    self.show_toast("Google-OAuth2-Anmeldung abgebrochen.");
+                }
+            }
+            WorkerOutput::GoogleOAuthLoggedOut {
+                removed,
+                remote_revoked,
+                remote_warning,
+            } => self.finish_oauth_logged_out(*removed, *remote_revoked, remote_warning.as_deref()),
+            WorkerOutput::GoogleOAuthFailed {
+                request_id,
+                title,
+                detail,
+                availability,
+            } => self.finish_oauth_failed(*request_id, title, detail, availability.clone()),
+            _ => return false,
+        }
+        true
+    }
+
+    fn finish_oauth_checked(
+        &mut self,
+        availability: KeyringAvailability,
+        summary: Option<merge_tracks_core::GoogleOAuthTokenSummary>,
+        corrupt_note: Option<String>,
+    ) {
+        let was_locked = matches!(
+            self.google_oauth.availability,
+            Some(KeyringAvailability::Locked)
+        );
+        let now_unlocked = matches!(
+            availability,
+            KeyringAvailability::Stored | KeyringAvailability::Empty
+        );
+        self.google_oauth
+            .apply_checked(availability, summary, corrupt_note);
+        if was_locked && now_unlocked {
+            self.worker.emit(WorkerInput::CheckKeyring);
+        }
+    }
+
+    fn finish_oauth_auth_url(
+        &mut self,
+        request_id: u64,
+        url: &OAuthLoginUrl,
+        sender: &ComponentSender<App>,
+    ) {
+        if self.google_oauth.set_auth_url(request_id, url.clone()) {
+            dialogs::open_external_uri(&self.window, url.as_str(), request_id, sender.clone());
+        }
+    }
+
+    fn finish_oauth_logged_in(
+        &mut self,
+        request_id: u64,
+        summary: merge_tracks_core::GoogleOAuthTokenSummary,
+    ) {
+        if self.google_oauth.finish_login_success(request_id, summary) {
+            self.worker.emit(WorkerInput::CheckKeyring);
+            self.show_toast("Google-OAuth2-Anmeldung sicher im System-Keyring gespeichert.");
+        }
+    }
+
+    fn finish_oauth_logged_out(
+        &mut self,
+        removed: bool,
+        remote_revoked: bool,
+        remote_warning: Option<&str>,
+    ) {
+        self.google_oauth.finish_logout_success();
+        if let Some(warning) = remote_warning {
+            self.last_error = Some((
+                "Abmeldung nur lokal abgeschlossen".to_owned(),
+                format!(
+                    "Der Remote-Widerruf bei Google schlug fehl ({warning}). \
+                     Der lokale Eintrag wurde dennoch aus dem System-Keyring entfernt."
+                ),
+            ));
+            self.show_toast("Aus dem System-Keyring entfernt.");
+            return;
+        }
+        let message = match (removed, remote_revoked) {
+            (true, true) => {
+                "Google-OAuth2-Anmeldung widerrufen und aus dem System-Keyring entfernt."
+            }
+            (true, false) => "Google-OAuth2-Anmeldung aus dem System-Keyring entfernt.",
+            (false, _) => "Im System-Keyring war keine Google-OAuth2-Anmeldung gespeichert.",
+        };
+        self.show_toast(message);
+    }
+
+    fn finish_oauth_failed(
+        &mut self,
+        request_id: Option<u64>,
+        title: &str,
+        detail: &str,
+        availability: Option<KeyringAvailability>,
+    ) {
+        let applied = if request_id.is_some() {
+            self.google_oauth
+                .finish_login_failed(request_id, availability)
+        } else {
+            self.google_oauth.finish_logout_failed(availability);
+            true
+        };
+        if applied {
+            self.last_error = Some((title.to_owned(), detail.to_owned()));
+        }
     }
 
     fn finish_keyring_saved(&mut self) {
@@ -1200,6 +1493,7 @@ impl App {
         notifications::withdraw_export_notification(&relm4::main_application());
         self.review_state = Some(review);
         self.view_stack.set_visible_child_name("review");
+        self.worker.emit(WorkerInput::CheckGoogleOAuth);
         self.show_toast("MergePlan erstellt – im Review-Editor prüfen & exportieren.");
     }
 
@@ -1246,6 +1540,7 @@ impl App {
         self.active_export_started_at = None;
         self.progress.mark_failed(&title);
         self.last_error = Some((title, detail));
+        self.worker.emit(WorkerInput::CheckGoogleOAuth);
     }
 
     fn suggested_output_filename(&self) -> String {
@@ -1277,6 +1572,7 @@ impl App {
             },
             &self.syncing,
         );
+        self.sections.google_oauth.sync(&self.google_oauth, busy);
         self.sections.config.sync(
             &ConfigViewState {
                 settings: &self.settings,
@@ -1549,6 +1845,13 @@ fn worker_output_job_id(output: &WorkerOutput) -> Option<u64> {
         | WorkerOutput::KeyringSaved
         | WorkerOutput::KeyringDeleted { .. }
         | WorkerOutput::KeyringFailed { .. }
+        | WorkerOutput::GoogleOAuthChecked { .. }
+        | WorkerOutput::GoogleOAuthUnlockDismissed
+        | WorkerOutput::GoogleOAuthAuthUrl { .. }
+        | WorkerOutput::GoogleOAuthLoggedIn { .. }
+        | WorkerOutput::GoogleOAuthLoginCancelled { .. }
+        | WorkerOutput::GoogleOAuthLoggedOut { .. }
+        | WorkerOutput::GoogleOAuthFailed { .. }
         | WorkerOutput::PreviewReady { .. }
         | WorkerOutput::PreviewFailed { .. } => None,
     }

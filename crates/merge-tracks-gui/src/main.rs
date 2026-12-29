@@ -4,6 +4,8 @@ mod about;
 mod app;
 mod audio_preview;
 mod dialogs;
+mod google_oauth_state;
+mod google_oauth_ui;
 mod input_memory;
 mod notifications;
 mod review_state;

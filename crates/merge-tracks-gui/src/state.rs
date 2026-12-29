@@ -1044,7 +1044,7 @@ pub fn format_pipeline_error(err: &PipelineError) -> (String, String) {
         PipelineError::Transcript(_) => (
             "Transcript konnte nicht geladen werden".to_owned(),
             format!(
-                "{err}\nFür öffentliche Google Docs reicht eine Link-Freigabe; für private Google Docs bitte einmalig per `merge-tracks google-auth login` anmelden (siehe docs/GOOGLE_OAUTH2.md) oder eine lokale .txt-/.md-Datei verwenden."
+                "{err}\nFür öffentliche Google Docs reicht eine Link-Freigabe; für private Google Docs bitte im Tab „Vorbereitung“ unter „Google Docs OAuth2“ anmelden (oder per `merge-tracks google-auth login`, siehe docs/GOOGLE_OAUTH2.md) bzw. eine lokale .txt-/.md-Datei verwenden."
             ),
         ),
         PipelineError::Llm(_) => (
@@ -1539,6 +1539,7 @@ mod tests {
             },
         ));
         assert!(t_title.contains("Transcript"));
+        assert!(t_detail.contains("Google Docs OAuth2"));
         assert!(t_detail.contains("google-auth login"));
         assert!(t_detail.contains("docs/GOOGLE_OAUTH2.md"));
     }

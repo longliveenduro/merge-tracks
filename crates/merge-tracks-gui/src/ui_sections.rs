@@ -16,6 +16,7 @@ use relm4::gtk::{self, glib};
 use crate::app::{
     ActionMsg, App, AppMsg, ConfigMsg, DialogMsg, InputMsg, JobAction, NoticeMsg, SourceMsg,
 };
+use crate::google_oauth_ui::GoogleOAuthSectionWidgets;
 use crate::state::{
     ApiKeyStatus, DiscoveryPreview, GuiSettings, PauseField, PlanSummaryView, ProgressState,
     format_api_key_status_subtitle,
@@ -84,6 +85,12 @@ pub const APP_CSS: &str = r#"
     padding: 10px 12px;
     background-color: alpha(@accent_color, 0.08);
 }
+.oauth-login-box {
+    border: 1px solid alpha(@accent_color, 0.35);
+    border-radius: 10px;
+    padding: 12px;
+    background-color: alpha(@accent_color, 0.08);
+}
 .cover-frame {
     border: 1px solid alpha(@window_fg_color, 0.16);
     border-radius: 8px;
@@ -99,13 +106,15 @@ pub const APP_CSS: &str = r#"
 }
 "#;
 
-/// Gebündelte Widget-Handles für alle vier Hauptsektionen.
+/// Gebündelte Widget-Handles für alle Hauptsektionen des Tabs „Vorbereitung“.
 #[derive(Debug)]
 pub struct GuiSections {
     /// Eingaben (Drag & Drop, Ordner, Transcript, Cover, Zielpfad).
     pub inputs: InputSectionWidgets,
     /// Gemini-API-Key-Status, Sitzungsfeld und Modellname.
     pub llm: LlmSectionWidgets,
+    /// Optionale Google-Docs-OAuth2-Verwaltung (Status, Login & Logout).
+    pub google_oauth: GoogleOAuthSectionWidgets,
     /// Prompt-Template und Pausen-Defaults.
     pub config: ConfigSectionWidgets,
     /// Fortschrittsanzeige, Abbruch, Fehlerkarte und Plan-Vorschau.
@@ -113,11 +122,12 @@ pub struct GuiSections {
 }
 
 impl GuiSections {
-    /// Erzeugt alle vier Sektionen und verbindet ihre Signale mit `sender`.
+    /// Erzeugt alle Sektionen und verbindet ihre Signale mit `sender`.
     pub fn build(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) -> Self {
         Self {
             inputs: build_input_section(sender, syncing),
             llm: build_llm_section(sender, syncing),
+            google_oauth: GoogleOAuthSectionWidgets::build(sender),
             config: build_config_section(sender, syncing),
             execution: build_execution_section(sender),
         }
@@ -128,6 +138,7 @@ impl GuiSections {
         container.append(&self.inputs.drop_zone);
         container.append(&self.inputs.group);
         container.append(&self.llm.group);
+        container.append(&self.google_oauth.group);
         container.append(&self.config.group);
         container.append(&self.execution.group);
     }
@@ -1013,7 +1024,7 @@ fn build_clearable_path_row(
     (row, clear_btn)
 }
 
-fn suffix_button(
+pub(crate) fn suffix_button(
     label: &str,
     sender: ComponentSender<App>,
     make_msg: impl Fn() -> AppMsg + 'static,
@@ -1105,7 +1116,7 @@ pub(crate) fn build_plain_action_row(title: &str, subtitle: Option<&str>) -> adw
     row
 }
 
-fn build_preferences_group(title: &str) -> adw::PreferencesGroup {
+pub(crate) fn build_preferences_group(title: &str) -> adw::PreferencesGroup {
     adw::PreferencesGroup::builder()
         .title(escape_markup_text(title))
         .build()
@@ -1171,6 +1182,12 @@ mod tests {
         assert!(
             review_hits.is_empty(),
             "unsichere Row-Builder in review_ui.rs: {review_hits:?}"
+        );
+
+        let oauth_hits = find_unsafe_row_builders(include_str!("google_oauth_ui.rs"));
+        assert!(
+            oauth_hits.is_empty(),
+            "unsichere Row-Builder in google_oauth_ui.rs: {oauth_hits:?}"
         );
     }
 }

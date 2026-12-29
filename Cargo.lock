@@ -1440,10 +1440,13 @@ dependencies = [
  "async-trait",
  "merge-tracks-core",
  "relm4",
+ "reqwest",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]

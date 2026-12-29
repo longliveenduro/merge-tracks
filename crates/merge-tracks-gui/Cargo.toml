@@ -18,7 +18,10 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
+wiremock.workspace = true
 
 [package.metadata.deb]
 name = "merge-tracks"
