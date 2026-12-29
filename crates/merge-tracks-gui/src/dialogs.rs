@@ -8,8 +8,8 @@ use relm4::adw::prelude::*;
 use relm4::gtk::{self, gio};
 
 use crate::app::{
-    ActionMsg, App, AppMsg, ConfigMsg, DialogMsg, InputMsg, JobAction, NoticeMsg, ReviewMsg,
-    SourceMsg,
+    ActionMsg, App, AppMsg, ConfigMsg, DialogMsg, GoogleOAuthMsg, InputMsg, JobAction, NoticeMsg,
+    ReviewMsg, SourceMsg,
 };
 use crate::review_state::ExportDialogInfo;
 
@@ -118,6 +118,74 @@ pub fn choose_review_cover_file(
         handle_file_result(result, &sender, |path| {
             AppMsg::Review(ReviewMsg::CoverSelected(path))
         });
+    });
+}
+
+/// Öffnet den nativen Dateidialog zur Auswahl einer Google-Desktop-App-`client_secret_*.json`.
+pub fn choose_google_oauth_credentials_file(
+    parent: &adw::ApplicationWindow,
+    initial_dir: Option<&Path>,
+    sender: ComponentSender<App>,
+) {
+    let dialog = build_dialog(
+        "Google-OAuth2-Credentials (client_secret_*.json) wählen",
+        initial_dir,
+    );
+    apply_suffix_filters(&dialog, "Google OAuth2 Credentials (JSON)", &["json"]);
+    dialog.open(Some(parent), gio::Cancellable::NONE, move |result| {
+        handle_file_result(result, &sender, |path| {
+            AppMsg::GoogleOAuth(GoogleOAuthMsg::CredentialsFileSelected(path))
+        });
+    });
+}
+
+/// Öffnet eine HTTP(S)-Autorisierungs-URL über das native Desktop-Portal (`gtk::UriLauncher`).
+pub fn open_external_uri(
+    parent: &adw::ApplicationWindow,
+    url: &str,
+    request_id: u64,
+    sender: ComponentSender<App>,
+) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        sender.input(AppMsg::GoogleOAuth(GoogleOAuthMsg::BrowserLaunchFailed {
+            request_id,
+            detail: "Nur HTTP(S)-URLs dürfen im Browser geöffnet werden.".to_owned(),
+        }));
+        return;
+    }
+    let launcher = gtk::UriLauncher::new(url);
+    launcher.launch(Some(parent), gio::Cancellable::NONE, move |result| {
+        if let Err(err) = result {
+            sender.input(AppMsg::GoogleOAuth(GoogleOAuthMsg::BrowserLaunchFailed {
+                request_id,
+                detail: err.to_string(),
+            }));
+        }
+    });
+}
+
+/// Zeigt einen Bestätigungsdialog vor dem Widerrufen und Entfernen der Google-OAuth2-Anmeldung.
+pub fn confirm_google_oauth_logout_dialog(
+    parent: &adw::ApplicationWindow,
+    masked_client_id: Option<&str>,
+    sender: ComponentSender<App>,
+) {
+    let client_line =
+        masked_client_id.map_or_else(String::new, |id| format!("Client-ID: {id}\n\n"));
+    let body = format!(
+        "{client_line}Das gespeicherte Token wird bei Google widerrufen und aus dem System-Keyring entfernt.\n\n\
+         Öffentliche Google Docs und lokale Transcript-Dateien bleiben unverändert nutzbar."
+    );
+    let dialog = adw::AlertDialog::new(Some("Von Google Docs abmelden?"), Some(&body));
+    dialog.add_response("cancel", "Abbrechen");
+    dialog.add_response("logout", "Abmelden");
+    dialog.set_response_appearance("logout", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    dialog.choose(Some(parent), gio::Cancellable::NONE, move |response| {
+        if response == "logout" {
+            sender.input(AppMsg::GoogleOAuth(GoogleOAuthMsg::ConfirmLogout));
+        }
     });
 }
 

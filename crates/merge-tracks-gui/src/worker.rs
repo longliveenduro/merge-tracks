@@ -8,19 +8,25 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use merge_tracks_core::{
-    AnalysisOutcome, AnalyzeRequest, ApiKey, ApiKeyStore, Config, ExportResult, GeminiAnalyzer,
-    GeminiConfig, GoogleDocAuth, GoogleOAuthStore, KeyringAvailability, KeyringError, LlmAnalyzer,
-    MergePlan, PipelineEvent, PreviewClip, PreviewOptions, PreviewTarget, RunExportRequest,
-    SystemKeyring, analyze_with_config_with_oauth, export_validated_plan,
-    probe_keyring_availability, render_preview_clip,
+    AnalysisOutcome, AnalyzeRequest, ApiKey, ApiKeyStore, Config,
+    DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS, DEFAULT_OAUTH_HTTP_TIMEOUT_SECS, ExportResult,
+    GeminiAnalyzer, GeminiConfig, GoogleDocAuth, GoogleOAuthClientCredentials,
+    GoogleOAuthEndpoints, GoogleOAuthError, GoogleOAuthStore, GoogleOAuthTokenSummary,
+    KeyringAvailability, KeyringError, LlmAnalyzer, MergePlan, PipelineEvent, PreviewClip,
+    PreviewOptions, PreviewTarget, RunExportRequest, StoredGoogleOAuth, SystemKeyring,
+    analyze_with_config_with_oauth, complete_loopback_login, current_unix_secs,
+    export_validated_plan, probe_google_oauth_availability, probe_keyring_availability,
+    read_env_google_oauth_client_credentials, render_preview_clip, revoke_google_oauth_token,
 };
 use relm4::{ComponentSender, Worker};
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
+use crate::google_oauth_state::{GoogleOAuthLoginSource, OAuthLoginUrl, format_google_oauth_error};
 use crate::review_state::PreviewKey;
 use crate::state::{AnalysisApiKeyInput, format_pipeline_error};
 
@@ -71,6 +77,15 @@ pub struct PreviewJob {
     pub options: PreviewOptions,
 }
 
+/// Auftrag für einen interaktiven Google-Docs-OAuth2-Loopback-Login.
+#[derive(Debug)]
+pub struct GoogleOAuthLoginJob {
+    /// Eindeutige Anfrage-ID zum Verwerfen veralteter Worker-Antworten.
+    pub request_id: u64,
+    /// Credentials-Quelle (JSON-Datei oder gespeicherte/Env-Credentials).
+    pub source: GoogleOAuthLoginSource,
+}
+
 /// Eingaben an den asynchronen Hintergrund-Worker.
 #[derive(Debug)]
 pub enum WorkerInput {
@@ -90,6 +105,16 @@ pub enum WorkerInput {
     SaveApiKeyToKeyring(ApiKey),
     /// Löscht den gespeicherten API-Key aus dem System-Keyring.
     DeleteApiKeyFromKeyring,
+    /// Prüft passiv den Google-OAuth2-Status (ohne Entsperr-Dialog).
+    CheckGoogleOAuth,
+    /// Entsperrt den System-Keyring explizit auf Nutzerwunsch und lädt den OAuth2-Status.
+    UnlockAndLoadGoogleOAuth,
+    /// Startet einen asynchronen OAuth2-Loopback-Login.
+    StartGoogleOAuthLogin(Box<GoogleOAuthLoginJob>),
+    /// Bricht einen laufenden OAuth2-Loopback-Login sofort ab.
+    CancelGoogleOAuthLogin,
+    /// Widerruft das Google-OAuth2-Token und löscht den Eintrag aus dem Keyring.
+    LogoutGoogleOAuth,
 }
 
 /// Rückmeldungen des Hintergrund-Workers an die Relm4-GUI.
@@ -164,6 +189,56 @@ pub enum WorkerOutput {
         /// Verständliche Fehlerbeschreibung.
         detail: String,
     },
+    /// Ergebnis der passiven Google-OAuth2-Statusprüfung bzw. nach explizitem Entsperren.
+    GoogleOAuthChecked {
+        /// Aktuelle Keyring-Verfügbarkeit.
+        availability: KeyringAvailability,
+        /// Maskierte Token-Zusammenfassung (nur bei entsperrtem, gültigem Eintrag).
+        summary: Option<GoogleOAuthTokenSummary>,
+        /// Hinweis bei beschädigtem Keyring-Eintrag.
+        corrupt_note: Option<String>,
+    },
+    /// Der Benutzer hat den expliziten Entsperr-Dialog für Google-OAuth2 abgebrochen.
+    GoogleOAuthUnlockDismissed,
+    /// Die lokale Loopback-Session steht bereit und liefert die Browser-Login-URL.
+    GoogleOAuthAuthUrl {
+        /// Zugehörige Anfrage-ID.
+        request_id: u64,
+        /// Redigierbare Login-URL.
+        url: OAuthLoginUrl,
+    },
+    /// Der OAuth2-Loopback-Login wurde abgeschlossen und gespeichert.
+    GoogleOAuthLoggedIn {
+        /// Zugehörige Anfrage-ID.
+        request_id: u64,
+        /// Maskierte Token-Zusammenfassung.
+        summary: GoogleOAuthTokenSummary,
+    },
+    /// Der laufende OAuth2-Loopback-Login wurde abgebrochen.
+    GoogleOAuthLoginCancelled {
+        /// Zugehörige Anfrage-ID.
+        request_id: u64,
+    },
+    /// Abmeldung aus dem System-Keyring wurde abgeschlossen.
+    GoogleOAuthLoggedOut {
+        /// Gibt an, ob ein Eintrag aus dem Keyring entfernt wurde.
+        removed: bool,
+        /// Gibt an, ob der Remote-Widerruf bei Google erfolgreich war.
+        remote_revoked: bool,
+        /// Optionale Warnung, falls der Remote-Widerruf fehlschlug.
+        remote_warning: Option<String>,
+    },
+    /// Eine Google-OAuth2-Operation schlug fehl.
+    GoogleOAuthFailed {
+        /// Zugehörige Login-Anfrage-ID (`None` bei Entsperren/Logout).
+        request_id: Option<u64>,
+        /// Kurzer deutscher Fehlertitel.
+        title: String,
+        /// Verständliche Fehlerbeschreibung.
+        detail: String,
+        /// Optional aktualisierte Keyring-Verfügbarkeit.
+        availability: Option<KeyringAvailability>,
+    },
 }
 
 struct ActiveTask {
@@ -176,9 +251,14 @@ pub struct WorkerEngine {
     runtime: Runtime,
     active_task: Option<ActiveTask>,
     active_preview_task: Option<ActiveTask>,
+    active_oauth_task: Option<ActiveTask>,
     analyzer_override: Option<Arc<dyn LlmAnalyzer>>,
     api_key_store: Arc<dyn ApiKeyStore>,
     google_oauth_store: Arc<dyn GoogleOAuthStore>,
+    google_oauth_endpoints: GoogleOAuthEndpoints,
+    oauth_callback_timeout: Duration,
+    oauth_http_timeout: Duration,
+    env_oauth_creds_override: Option<Option<GoogleOAuthClientCredentials>>,
 }
 
 impl fmt::Debug for WorkerEngine {
@@ -186,9 +266,11 @@ impl fmt::Debug for WorkerEngine {
         f.debug_struct("WorkerEngine")
             .field("has_active_task", &self.active_task.is_some())
             .field("has_active_preview", &self.active_preview_task.is_some())
+            .field("has_active_oauth_task", &self.active_oauth_task.is_some())
             .field("has_analyzer_override", &self.analyzer_override.is_some())
             .field("api_key_store", &self.api_key_store)
             .field("google_oauth_store", &self.google_oauth_store)
+            .field("google_oauth_endpoints", &self.google_oauth_endpoints)
             .finish()
     }
 }
@@ -222,10 +304,47 @@ impl WorkerEngine {
             runtime,
             active_task: None,
             active_preview_task: None,
+            active_oauth_task: None,
             analyzer_override,
             api_key_store,
             google_oauth_store,
+            google_oauth_endpoints: GoogleOAuthEndpoints::default(),
+            oauth_callback_timeout: Duration::from_secs(DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS),
+            oauth_http_timeout: Duration::from_secs(DEFAULT_OAUTH_HTTP_TIMEOUT_SECS),
+            env_oauth_creds_override: None,
         }
+    }
+
+    /// Überschreibt die Google-OAuth2-Endpunkte (z. B. für Offline-Tests mit `wiremock`).
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_google_oauth_endpoints(mut self, endpoints: GoogleOAuthEndpoints) -> Self {
+        self.google_oauth_endpoints = endpoints;
+        self
+    }
+
+    /// Überschreibt Callback- und HTTP-Timeouts für OAuth2-Operationen.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_google_oauth_timeouts(
+        mut self,
+        callback_timeout: Duration,
+        http_timeout: Duration,
+    ) -> Self {
+        self.oauth_callback_timeout = callback_timeout;
+        self.oauth_http_timeout = http_timeout;
+        self
+    }
+
+    /// Überschreibt optionale Env-Client-Credentials (für deterministische Tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_env_google_oauth_credentials(
+        mut self,
+        creds: Option<GoogleOAuthClientCredentials>,
+    ) -> Self {
+        self.env_oauth_creds_override = Some(creds);
+        self
     }
 
     /// Verarbeitet eine [`WorkerInput`]-Nachricht nicht-blockierend.
@@ -244,7 +363,7 @@ impl WorkerEngine {
         }
     }
 
-    fn handle_keyring_input<F>(&self, input: WorkerInput, emit: Arc<F>)
+    fn handle_keyring_input<F>(&mut self, input: WorkerInput, emit: Arc<F>)
     where
         F: Fn(WorkerOutput) + Send + Sync + 'static,
     {
@@ -252,6 +371,20 @@ impl WorkerEngine {
             WorkerInput::CheckKeyring => self.spawn_check_keyring(emit),
             WorkerInput::SaveApiKeyToKeyring(key) => self.spawn_save_keyring(key, emit),
             WorkerInput::DeleteApiKeyFromKeyring => self.spawn_delete_keyring(emit),
+            other => self.handle_google_oauth_input(other, emit),
+        }
+    }
+
+    fn handle_google_oauth_input<F>(&mut self, input: WorkerInput, emit: Arc<F>)
+    where
+        F: Fn(WorkerOutput) + Send + Sync + 'static,
+    {
+        match input {
+            WorkerInput::CheckGoogleOAuth => self.spawn_check_google_oauth(emit),
+            WorkerInput::UnlockAndLoadGoogleOAuth => self.spawn_unlock_google_oauth(emit),
+            WorkerInput::StartGoogleOAuthLogin(job) => self.start_google_oauth_login(*job, emit),
+            WorkerInput::CancelGoogleOAuthLogin => self.cancel_google_oauth_login(emit),
+            WorkerInput::LogoutGoogleOAuth => self.spawn_logout_google_oauth(emit),
             _ => {}
         }
     }
@@ -324,6 +457,88 @@ impl WorkerEngine {
         });
     }
 
+    fn spawn_check_google_oauth<F>(&self, emit: Arc<F>)
+    where
+        F: Fn(WorkerOutput) + Send + Sync + 'static,
+    {
+        let store = Arc::clone(&self.google_oauth_store);
+        self.runtime.spawn(async move {
+            emit(check_google_oauth_status(store.as_ref()).await);
+        });
+    }
+
+    fn spawn_unlock_google_oauth<F>(&self, emit: Arc<F>)
+    where
+        F: Fn(WorkerOutput) + Send + Sync + 'static,
+    {
+        let store = Arc::clone(&self.google_oauth_store);
+        self.runtime.spawn(async move {
+            emit(unlock_google_oauth_status(store.as_ref()).await);
+        });
+    }
+
+    fn start_google_oauth_login<F>(&mut self, job: GoogleOAuthLoginJob, emit: Arc<F>)
+    where
+        F: Fn(WorkerOutput) + Send + Sync + 'static,
+    {
+        self.abort_oauth_silently();
+        let request_id = job.request_id;
+        let ctx = OAuthLoginTaskContext {
+            store: Arc::clone(&self.google_oauth_store),
+            endpoints: self.google_oauth_endpoints.clone(),
+            callback_timeout: self.oauth_callback_timeout,
+            http_timeout: self.oauth_http_timeout,
+            env_creds_override: self.env_oauth_creds_override.clone(),
+        };
+        info!(request_id, "Starte Google-OAuth2-Loopback-Login");
+        let handle = self.runtime.spawn(async move {
+            run_google_oauth_login_task(job, ctx, emit).await;
+        });
+        self.active_oauth_task = Some(ActiveTask {
+            job_id: request_id,
+            handle,
+        });
+    }
+
+    fn cancel_google_oauth_login<F>(&mut self, emit: Arc<F>)
+    where
+        F: Fn(WorkerOutput) + Send + Sync + 'static,
+    {
+        let Some(task) = self.active_oauth_task.take() else {
+            return;
+        };
+        info!(
+            request_id = task.job_id,
+            "Breche laufenden Google-OAuth2-Login ab"
+        );
+        task.handle.abort();
+        emit(WorkerOutput::GoogleOAuthLoginCancelled {
+            request_id: task.job_id,
+        });
+    }
+
+    fn abort_oauth_silently(&mut self) {
+        if let Some(previous) = self.active_oauth_task.take() {
+            debug!(
+                request_id = previous.job_id,
+                "Ersetze vorherigen Google-OAuth2-Login"
+            );
+            previous.handle.abort();
+        }
+    }
+
+    fn spawn_logout_google_oauth<F>(&self, emit: Arc<F>)
+    where
+        F: Fn(WorkerOutput) + Send + Sync + 'static,
+    {
+        let store = Arc::clone(&self.google_oauth_store);
+        let endpoints = self.google_oauth_endpoints.clone();
+        let timeout = self.oauth_http_timeout;
+        self.runtime.spawn(async move {
+            emit(run_google_oauth_logout(store.as_ref(), &endpoints, timeout).await);
+        });
+    }
+
     fn start_export<F>(&mut self, job: ExportJob, emit: Arc<F>)
     where
         F: Fn(WorkerOutput) + Send + Sync + 'static,
@@ -385,6 +600,7 @@ impl Drop for WorkerEngine {
     fn drop(&mut self) {
         self.abort_existing_silently();
         self.cancel_preview();
+        self.abort_oauth_silently();
     }
 }
 
@@ -511,6 +727,277 @@ fn keyring_error_to_availability(err: &KeyringError) -> Option<KeyringAvailabili
         KeyringError::Dismissed
         | KeyringError::InvalidSecret { .. }
         | KeyringError::Backend { .. } => None,
+    }
+}
+
+struct OAuthLoginTaskContext {
+    store: Arc<dyn GoogleOAuthStore>,
+    endpoints: GoogleOAuthEndpoints,
+    callback_timeout: Duration,
+    http_timeout: Duration,
+    env_creds_override: Option<Option<GoogleOAuthClientCredentials>>,
+}
+
+async fn check_google_oauth_status(store: &dyn GoogleOAuthStore) -> WorkerOutput {
+    let availability = probe_google_oauth_availability(store).await;
+    if !matches!(availability, KeyringAvailability::Stored) {
+        return WorkerOutput::GoogleOAuthChecked {
+            availability,
+            summary: None,
+            corrupt_note: None,
+        };
+    }
+    map_loaded_oauth_to_checked(store.load_google_oauth().await)
+}
+
+async fn unlock_google_oauth_status(store: &dyn GoogleOAuthStore) -> WorkerOutput {
+    match store.load_google_oauth().await {
+        Ok(Some(stored)) => WorkerOutput::GoogleOAuthChecked {
+            availability: KeyringAvailability::Stored,
+            summary: Some(stored.status_summary(current_unix_secs())),
+            corrupt_note: None,
+        },
+        Ok(None) => WorkerOutput::GoogleOAuthChecked {
+            availability: KeyringAvailability::Empty,
+            summary: None,
+            corrupt_note: None,
+        },
+        Err(KeyringError::Dismissed) => WorkerOutput::GoogleOAuthUnlockDismissed,
+        Err(KeyringError::InvalidSecret { reason }) => WorkerOutput::GoogleOAuthChecked {
+            availability: KeyringAvailability::Stored,
+            summary: None,
+            corrupt_note: Some(reason),
+        },
+        Err(err) => WorkerOutput::GoogleOAuthFailed {
+            request_id: None,
+            title: "Keyring konnte nicht entsperrt werden".to_owned(),
+            detail: err.to_string(),
+            availability: keyring_error_to_availability(&err),
+        },
+    }
+}
+
+fn map_loaded_oauth_to_checked(
+    result: Result<Option<StoredGoogleOAuth>, KeyringError>,
+) -> WorkerOutput {
+    match result {
+        Ok(Some(stored)) => WorkerOutput::GoogleOAuthChecked {
+            availability: KeyringAvailability::Stored,
+            summary: Some(stored.status_summary(current_unix_secs())),
+            corrupt_note: None,
+        },
+        Ok(None) => WorkerOutput::GoogleOAuthChecked {
+            availability: KeyringAvailability::Empty,
+            summary: None,
+            corrupt_note: None,
+        },
+        Err(KeyringError::Locked { .. }) => WorkerOutput::GoogleOAuthChecked {
+            availability: KeyringAvailability::Locked,
+            summary: None,
+            corrupt_note: None,
+        },
+        Err(KeyringError::InvalidSecret { reason }) => WorkerOutput::GoogleOAuthChecked {
+            availability: KeyringAvailability::Stored,
+            summary: None,
+            corrupt_note: Some(reason),
+        },
+        Err(err) => WorkerOutput::GoogleOAuthChecked {
+            availability: keyring_error_to_availability(&err)
+                .unwrap_or(KeyringAvailability::Stored),
+            summary: None,
+            corrupt_note: Some(err.to_string()),
+        },
+    }
+}
+
+async fn run_google_oauth_login_task<F>(
+    job: GoogleOAuthLoginJob,
+    ctx: OAuthLoginTaskContext,
+    emit: Arc<F>,
+) where
+    F: Fn(WorkerOutput) + Send + Sync + 'static,
+{
+    let request_id = job.request_id;
+    if let KeyringAvailability::Unavailable(reason) =
+        probe_google_oauth_availability(ctx.store.as_ref()).await
+    {
+        emit(WorkerOutput::GoogleOAuthFailed {
+            request_id: Some(request_id),
+            title: "System-Keyring nicht verfügbar".to_owned(),
+            detail: format!(
+                "OAuth2-Tokens werden ausschließlich im System-Keyring gespeichert ({reason}). \
+                 Öffentliche Google Docs und lokale Dateien funktionieren weiterhin ohne Anmeldung."
+            ),
+            availability: Some(KeyringAvailability::Unavailable(reason)),
+        });
+        return;
+    }
+
+    let creds = match resolve_gui_oauth_credentials(
+        &job.source,
+        ctx.store.as_ref(),
+        ctx.env_creds_override.as_ref(),
+    )
+    .await
+    {
+        Ok(creds) => creds,
+        Err((title, detail, availability)) => {
+            emit(WorkerOutput::GoogleOAuthFailed {
+                request_id: Some(request_id),
+                title,
+                detail,
+                availability,
+            });
+            return;
+        }
+    };
+
+    let emit_url = Arc::clone(&emit);
+    let result = complete_loopback_login(
+        &creds,
+        &ctx.endpoints,
+        ctx.store.as_ref(),
+        ctx.callback_timeout,
+        ctx.http_timeout,
+        move |auth_url| {
+            emit_url(WorkerOutput::GoogleOAuthAuthUrl {
+                request_id,
+                url: OAuthLoginUrl::new(auth_url.to_owned()),
+            });
+        },
+    )
+    .await;
+
+    emit(map_login_result(request_id, result));
+}
+
+fn map_login_result(
+    request_id: u64,
+    result: Result<GoogleOAuthTokenSummary, GoogleOAuthError>,
+) -> WorkerOutput {
+    match result {
+        Ok(summary) => WorkerOutput::GoogleOAuthLoggedIn {
+            request_id,
+            summary,
+        },
+        Err(err) => {
+            let (title, detail, availability) = format_google_oauth_error(&err);
+            WorkerOutput::GoogleOAuthFailed {
+                request_id: Some(request_id),
+                title,
+                detail,
+                availability,
+            }
+        }
+    }
+}
+
+async fn resolve_gui_oauth_credentials(
+    source: &GoogleOAuthLoginSource,
+    store: &dyn GoogleOAuthStore,
+    env_override: Option<&Option<GoogleOAuthClientCredentials>>,
+) -> Result<GoogleOAuthClientCredentials, (String, String, Option<KeyringAvailability>)> {
+    match source {
+        GoogleOAuthLoginSource::CredentialsFile(path) => {
+            GoogleOAuthClientCredentials::from_credentials_file(path)
+                .map_err(|err| format_google_oauth_error(&err))
+        }
+        GoogleOAuthLoginSource::StoredOrEnv => {
+            resolve_stored_or_env_credentials(store, env_override).await
+        }
+    }
+}
+
+async fn resolve_stored_or_env_credentials(
+    store: &dyn GoogleOAuthStore,
+    env_override: Option<&Option<GoogleOAuthClientCredentials>>,
+) -> Result<GoogleOAuthClientCredentials, (String, String, Option<KeyringAvailability>)> {
+    match store.load_google_oauth().await {
+        Ok(Some(stored)) => {
+            return stored
+                .client_credentials()
+                .map_err(|err| format_google_oauth_error(&err));
+        }
+        Ok(None) | Err(KeyringError::InvalidSecret { .. }) => {}
+        Err(err) => {
+            return Err((
+                "Keyring-Zugriff fehlgeschlagen".to_owned(),
+                err.to_string(),
+                keyring_error_to_availability(&err),
+            ));
+        }
+    }
+    let env_creds = match env_override {
+        Some(override_val) => override_val.clone(),
+        None => read_env_google_oauth_client_credentials()
+            .map_err(|err| format_google_oauth_error(&err))?,
+    };
+    env_creds.ok_or_else(|| {
+        (
+            "Keine OAuth2-Client-Konfiguration gefunden".to_owned(),
+            "Bitte eine Desktop-App-JSON (`client_secret_*.json`) über „Anmelden…“ bzw. „JSON wählen…“ auswählen.".to_owned(),
+            None,
+        )
+    })
+}
+
+async fn run_google_oauth_logout(
+    store: &dyn GoogleOAuthStore,
+    endpoints: &GoogleOAuthEndpoints,
+    timeout: Duration,
+) -> WorkerOutput {
+    let (stored, load_warning) = match store.load_google_oauth().await {
+        Ok(entry) => (entry, None),
+        Err(KeyringError::InvalidSecret { reason }) => (
+            None,
+            Some(format!(
+                "Gespeicherter Eintrag war beschädigt und konnte nicht remote widerrufen werden: {reason}"
+            )),
+        ),
+        Err(err) => {
+            return WorkerOutput::GoogleOAuthFailed {
+                request_id: None,
+                title: "Abmeldung fehlgeschlagen".to_owned(),
+                detail: err.to_string(),
+                availability: keyring_error_to_availability(&err),
+            };
+        }
+    };
+    let (remote_revoked, remote_warning) = match stored.as_ref() {
+        Some(entry) => attempt_remote_revoke(entry, endpoints, timeout).await,
+        None => (false, load_warning),
+    };
+    delete_local_oauth_after_revoke(store, remote_revoked, remote_warning).await
+}
+
+async fn attempt_remote_revoke(
+    entry: &StoredGoogleOAuth,
+    endpoints: &GoogleOAuthEndpoints,
+    timeout: Duration,
+) -> (bool, Option<String>) {
+    match revoke_google_oauth_token(entry, endpoints, timeout).await {
+        Ok(()) => (true, None),
+        Err(err) => (false, Some(err.to_string())),
+    }
+}
+
+async fn delete_local_oauth_after_revoke(
+    store: &dyn GoogleOAuthStore,
+    remote_revoked: bool,
+    remote_warning: Option<String>,
+) -> WorkerOutput {
+    match store.delete_google_oauth().await {
+        Ok(removed) => WorkerOutput::GoogleOAuthLoggedOut {
+            removed,
+            remote_revoked,
+            remote_warning,
+        },
+        Err(err) => WorkerOutput::GoogleOAuthFailed {
+            request_id: None,
+            title: "Lokaler Keyring-Eintrag konnte nicht entfernt werden".to_owned(),
+            detail: err.to_string(),
+            availability: keyring_error_to_availability(&err),
+        },
     }
 }
 
@@ -898,5 +1385,337 @@ mod tests {
             panic!("PreviewReady erwartet, erhalten: {msg:?}");
         };
         assert!(clip.path().is_file());
+    }
+
+    fn sample_stored_oauth(expires_at_unix: u64) -> StoredGoogleOAuth {
+        StoredGoogleOAuth {
+            schema_version: merge_tracks_core::GOOGLE_OAUTH_STORAGE_SCHEMA_VERSION,
+            client_id: "123456-test.apps.googleusercontent.com".to_owned(),
+            client_secret: Some("client-secret-test".to_owned()),
+            access_token: "ya29.test-access".to_owned(),
+            refresh_token: Some("1//test-refresh".to_owned()),
+            expires_at_unix,
+            scope: merge_tracks_core::GOOGLE_DRIVE_READONLY_SCOPE.to_owned(),
+        }
+    }
+
+    fn test_oauth_engine(
+        oauth_store: Arc<merge_tracks_core::InMemoryGoogleOAuthStore>,
+        endpoints: GoogleOAuthEndpoints,
+    ) -> WorkerEngine {
+        WorkerEngine::with_stores(None, Arc::new(InMemoryApiKeyStore::empty()), oauth_store)
+            .with_google_oauth_endpoints(endpoints)
+            .with_google_oauth_timeouts(Duration::from_secs(10), Duration::from_secs(5))
+            .with_env_google_oauth_credentials(None)
+    }
+
+    fn trigger_loopback_callback(auth_url: &str, code: &str) {
+        let parsed = reqwest::Url::parse(auth_url).expect("auth url");
+        let redirect = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .expect("redirect_uri")
+            .1
+            .into_owned();
+        let state = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .expect("state")
+            .1
+            .into_owned();
+        let callback = format!("{redirect}?code={code}&state={state}");
+        std::thread::spawn(move || {
+            let rt = Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt");
+            rt.block_on(async move {
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .expect("client");
+                let _ = client.get(&callback).send().await;
+            });
+        });
+    }
+
+    fn write_desktop_credentials_json(dir: &Path, client_id: &str) -> std::path::PathBuf {
+        let path = dir.join("client_secret_test.json");
+        let json = serde_json::json!({
+            "installed": {
+                "client_id": client_id,
+                "client_secret": "desktop-secret"
+            }
+        });
+        std::fs::write(&path, json.to_string()).expect("write json");
+        path
+    }
+
+    #[test]
+    fn worker_google_oauth_passive_check_and_unlock_transitions() {
+        let store = Arc::new(merge_tracks_core::InMemoryGoogleOAuthStore::empty());
+        let mut engine = test_oauth_engine(Arc::clone(&store), GoogleOAuthEndpoints::default());
+
+        let (emit, rx) = channel_emitter();
+        engine.handle_input(WorkerInput::CheckGoogleOAuth, emit);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).expect("checked"),
+            WorkerOutput::GoogleOAuthChecked {
+                availability: KeyringAvailability::Empty,
+                summary: None,
+                corrupt_note: None,
+            }
+        ));
+        assert_eq!(store.access_count(), 1, "Empty darf load nicht aufrufen");
+
+        store.set_failure(Some(SimulatedKeyringFailure::Locked("gesperrt".to_owned())));
+        let (emit, rx) = channel_emitter();
+        engine.handle_input(WorkerInput::CheckGoogleOAuth, emit);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).expect("locked"),
+            WorkerOutput::GoogleOAuthChecked {
+                availability: KeyringAvailability::Locked,
+                summary: None,
+                corrupt_note: None,
+            }
+        ));
+        assert_eq!(store.access_count(), 2, "Locked darf load nicht aufrufen");
+
+        store.set_failure(Some(SimulatedKeyringFailure::Dismissed));
+        let (emit, rx) = channel_emitter();
+        engine.handle_input(WorkerInput::UnlockAndLoadGoogleOAuth, emit);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).expect("dismissed"),
+            WorkerOutput::GoogleOAuthUnlockDismissed
+        ));
+
+        let stored_store = Arc::new(merge_tracks_core::InMemoryGoogleOAuthStore::with_stored(
+            sample_stored_oauth(current_unix_secs() + 3_600),
+        ));
+        let mut stored_engine =
+            test_oauth_engine(Arc::clone(&stored_store), GoogleOAuthEndpoints::default());
+        let (emit, rx) = channel_emitter();
+        stored_engine.handle_input(WorkerInput::CheckGoogleOAuth, emit);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).expect("stored"),
+            WorkerOutput::GoogleOAuthChecked {
+                availability: KeyringAvailability::Stored,
+                summary: Some(_),
+                corrupt_note: None,
+            }
+        ));
+
+        stored_store.set_failure(Some(SimulatedKeyringFailure::Unavailable(
+            "kein Secret Service".to_owned(),
+        )));
+        let (emit, rx) = channel_emitter();
+        stored_engine.handle_input(WorkerInput::CheckGoogleOAuth, emit);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).expect("unavail"),
+            WorkerOutput::GoogleOAuthChecked {
+                availability: KeyringAvailability::Unavailable(_),
+                summary: None,
+                corrupt_note: None,
+            }
+        ));
+    }
+
+    fn run_login_expect_ok(
+        engine: &mut WorkerEngine,
+        request_id: u64,
+        source: GoogleOAuthLoginSource,
+        code: &str,
+    ) {
+        let (emit, rx) = channel_emitter();
+        engine.handle_input(
+            WorkerInput::StartGoogleOAuthLogin(Box::new(GoogleOAuthLoginJob {
+                request_id,
+                source,
+            })),
+            emit,
+        );
+        let url_msg = rx.recv_timeout(Duration::from_secs(5)).expect("auth url");
+        let WorkerOutput::GoogleOAuthAuthUrl {
+            request_id: got_id,
+            url,
+        } = url_msg
+        else {
+            panic!("GoogleOAuthAuthUrl erwartet, erhalten: {url_msg:?}");
+        };
+        assert_eq!(got_id, request_id);
+        trigger_loopback_callback(url.as_str(), code);
+        let logged_in = rx.recv_timeout(Duration::from_secs(5)).expect("logged in");
+        assert!(matches!(
+            logged_in,
+            WorkerOutput::GoogleOAuthLoggedIn {
+                request_id: got, ..
+            } if got == request_id
+        ));
+    }
+
+    #[test]
+    fn worker_google_oauth_login_relogin_and_cancel_work_offline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let creds_path =
+            write_desktop_credentials_json(dir.path(), "9999-gui.apps.googleusercontent.com");
+        let rt = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let server = rt.block_on(wiremock::MockServer::start());
+        rt.block_on(
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/token"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "access_token": "ya29.gui-login",
+                        "refresh_token": "1//gui-refresh",
+                        "expires_in": 3600,
+                        "scope": merge_tracks_core::GOOGLE_DRIVE_READONLY_SCOPE
+                    }),
+                ))
+                .mount(&server),
+        );
+        let endpoints = GoogleOAuthEndpoints {
+            auth_url: format!("{}/auth", server.uri()),
+            token_url: format!("{}/token", server.uri()),
+            revoke_url: format!("{}/revoke", server.uri()),
+            drive_export_base_url: format!("{}/drive", server.uri()),
+        };
+
+        let store = Arc::new(merge_tracks_core::InMemoryGoogleOAuthStore::empty());
+        let mut engine = test_oauth_engine(Arc::clone(&store), endpoints);
+
+        run_login_expect_ok(
+            &mut engine,
+            1,
+            GoogleOAuthLoginSource::CredentialsFile(creds_path),
+            "gui-code-1",
+        );
+        assert!(store.has_stored_cached());
+        run_login_expect_ok(
+            &mut engine,
+            2,
+            GoogleOAuthLoginSource::StoredOrEnv,
+            "gui-code-2",
+        );
+
+        let (emit, rx) = channel_emitter();
+        engine.handle_input(
+            WorkerInput::StartGoogleOAuthLogin(Box::new(GoogleOAuthLoginJob {
+                request_id: 3,
+                source: GoogleOAuthLoginSource::StoredOrEnv,
+            })),
+            emit,
+        );
+        let _ = rx.recv_timeout(Duration::from_secs(5)).expect("auth url 3");
+        let (c_emit, c_rx) = channel_emitter();
+        engine.handle_input(WorkerInput::CancelGoogleOAuthLogin, c_emit);
+        assert!(matches!(
+            c_rx.recv_timeout(Duration::from_secs(2))
+                .expect("cancelled"),
+            WorkerOutput::GoogleOAuthLoginCancelled { request_id: 3 }
+        ));
+    }
+
+    #[test]
+    fn worker_google_oauth_rejects_unavailable_keyring_and_web_client_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let web_json = dir.path().join("web_client.json");
+        std::fs::write(&web_json, r#"{"web":{"client_id":"abc"}}"#).expect("write web json");
+
+        let unavail_store = Arc::new(merge_tracks_core::InMemoryGoogleOAuthStore::failing(
+            SimulatedKeyringFailure::Unavailable("kein Keyring".to_owned()),
+        ));
+        let mut unavail_engine = test_oauth_engine(unavail_store, GoogleOAuthEndpoints::default());
+        let (emit, rx) = channel_emitter();
+        unavail_engine.handle_input(
+            WorkerInput::StartGoogleOAuthLogin(Box::new(GoogleOAuthLoginJob {
+                request_id: 4,
+                source: GoogleOAuthLoginSource::CredentialsFile(web_json.clone()),
+            })),
+            emit,
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("unavail fail"),
+            WorkerOutput::GoogleOAuthFailed {
+                request_id: Some(4),
+                availability: Some(KeyringAvailability::Unavailable(_)),
+                ..
+            }
+        ));
+
+        let empty_store = Arc::new(merge_tracks_core::InMemoryGoogleOAuthStore::empty());
+        let mut empty_engine = test_oauth_engine(empty_store, GoogleOAuthEndpoints::default());
+        let (emit, rx) = channel_emitter();
+        empty_engine.handle_input(
+            WorkerInput::StartGoogleOAuthLogin(Box::new(GoogleOAuthLoginJob {
+                request_id: 5,
+                source: GoogleOAuthLoginSource::CredentialsFile(web_json),
+            })),
+            emit,
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("web json fail"),
+            WorkerOutput::GoogleOAuthFailed {
+                request_id: Some(5),
+                ..
+            }
+        ));
+    }
+
+    fn run_logout_with_status(status: u16) -> (WorkerOutput, bool) {
+        let rt = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let server = rt.block_on(wiremock::MockServer::start());
+        rt.block_on(
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/revoke"))
+                .respond_with(wiremock::ResponseTemplate::new(status))
+                .mount(&server),
+        );
+        let store = Arc::new(merge_tracks_core::InMemoryGoogleOAuthStore::with_stored(
+            sample_stored_oauth(current_unix_secs() + 3_600),
+        ));
+        let mut engine = test_oauth_engine(
+            Arc::clone(&store),
+            GoogleOAuthEndpoints {
+                revoke_url: format!("{}/revoke", server.uri()),
+                ..GoogleOAuthEndpoints::default()
+            },
+        );
+        let (emit, rx) = channel_emitter();
+        engine.handle_input(WorkerInput::LogoutGoogleOAuth, emit);
+        let msg = rx.recv_timeout(Duration::from_secs(5)).expect("logout");
+        (msg, store.has_stored_cached())
+    }
+
+    #[test]
+    fn worker_google_oauth_logout_removes_local_entry_even_if_revoke_fails() {
+        let (ok_msg, ok_still_stored) = run_logout_with_status(200);
+        assert!(matches!(
+            ok_msg,
+            WorkerOutput::GoogleOAuthLoggedOut {
+                removed: true,
+                remote_revoked: true,
+                remote_warning: None,
+            }
+        ));
+        assert!(!ok_still_stored);
+
+        let (fail_msg, fail_still_stored) = run_logout_with_status(500);
+        assert!(matches!(
+            fail_msg,
+            WorkerOutput::GoogleOAuthLoggedOut {
+                removed: true,
+                remote_revoked: false,
+                remote_warning: Some(_),
+            }
+        ));
+        assert!(!fail_still_stored);
     }
 }
