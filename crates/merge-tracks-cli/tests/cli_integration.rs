@@ -396,3 +396,45 @@ fn api_key_status_and_non_tty_set_behave_cleanly_without_dbus() {
     assert!(!set_non_tty.status.success());
     assert!(stderr_str(&set_non_tty).contains("--stdin"));
 }
+
+#[test]
+fn google_auth_help_status_and_login_behave_cleanly_without_dbus() {
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let xdg = tmp.path().join("xdg");
+
+    let help = cli_cmd(&home, &xdg)
+        .args(["google-auth", "--help"])
+        .output()
+        .expect("run google-auth --help");
+    assert!(help.status.success(), "stderr: {}", stderr_str(&help));
+    let help_out = stdout_str(&help);
+    for cmd in ["login", "status", "logout"] {
+        assert!(help_out.contains(cmd), "missing {cmd} in help");
+    }
+
+    let status = cli_cmd(&home, &xdg)
+        .args(["google-auth", "status"])
+        .env_remove("MERGE_TRACKS_GOOGLE_CLIENT_ID")
+        .env_remove("MERGE_TRACKS_GOOGLE_CLIENT_SECRET")
+        .output()
+        .expect("run google-auth status");
+    assert!(status.status.success(), "stderr: {}", stderr_str(&status));
+    let status_out = stdout_str(&status);
+    assert!(status_out.contains("MERGE_TRACKS_GOOGLE_CLIENT_ID: nicht gesetzt"));
+    assert!(status_out.contains("nicht verfügbar"));
+
+    let login = cli_cmd(&home, &xdg)
+        .args(["google-auth", "login", "--no-browser"])
+        .env_remove("MERGE_TRACKS_GOOGLE_CLIENT_ID")
+        .env_remove("MERGE_TRACKS_GOOGLE_CLIENT_SECRET")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run google-auth login without dbus");
+    assert!(!login.status.success());
+    let login_err = stderr_str(&login);
+    assert!(login_err.contains("System-Keyring"));
+    assert!(login_err.contains("lokale .txt-/.md-Datei"));
+}

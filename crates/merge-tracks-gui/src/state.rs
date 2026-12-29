@@ -1043,7 +1043,9 @@ pub fn format_pipeline_error(err: &PipelineError) -> (String, String) {
         ),
         PipelineError::Transcript(_) => (
             "Transcript konnte nicht geladen werden".to_owned(),
-            format!("{err}\nFür Google Docs muss der Link öffentlich lesbar sein."),
+            format!(
+                "{err}\nFür öffentliche Google Docs reicht eine Link-Freigabe; für private Google Docs bitte einmalig per `merge-tracks google-auth login` anmelden (siehe docs/GOOGLE_OAUTH2.md) oder eine lokale .txt-/.md-Datei verwenden."
+            ),
         ),
         PipelineError::Llm(_) => (
             "LLM-Analyse fehlgeschlagen".to_owned(),
@@ -1529,6 +1531,16 @@ mod tests {
         ));
         assert!(title.contains("LLM-Analyse"));
         assert!(detail.contains("API-Key"));
+
+        let (t_title, t_detail) = format_pipeline_error(&PipelineError::Transcript(
+            merge_tracks_core::TranscriptError::AuthenticationRequired {
+                url: "https://docs.google.com/document/d/private/edit".to_owned(),
+                reason: "HTTP 403".to_owned(),
+            },
+        ));
+        assert!(t_title.contains("Transcript"));
+        assert!(t_detail.contains("google-auth login"));
+        assert!(t_detail.contains("docs/GOOGLE_OAUTH2.md"));
     }
 
     fn review_for_chapter(

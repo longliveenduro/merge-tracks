@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{ArgAction, Parser, Subcommand};
-use merge_tracks_core::{APP_NAME, VERSION};
+use merge_tracks_core::{APP_NAME, DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS, VERSION};
 
 /// Befehlszeilenargumente für `merge-tracks`.
 #[derive(Debug, Parser)]
@@ -23,7 +23,7 @@ pub struct Cli {
     #[arg(long, value_name = "DIR", required_unless_present = "from_plan")]
     pub dir: Option<PathBuf>,
 
-    /// Google-Doc-URL (öffentlich geteilt) oder Pfad zu einem Transcript.
+    /// Google-Doc-URL (öffentlich geteilt oder privat via `google-auth login`) oder Pfad zu einem Transcript.
     #[arg(
         long,
         value_name = "URL",
@@ -104,6 +104,47 @@ pub enum CliCommand {
         /// Auszuführende Keyring-Aktion.
         #[command(subcommand)]
         action: ApiKeyCommand,
+    },
+    /// Verwaltet die Google-Docs-OAuth2-Anmeldung im System-Keyring (für private Google Docs).
+    GoogleAuth {
+        /// Auszuführende Google-OAuth2-Aktion.
+        #[command(subcommand)]
+        action: GoogleAuthCommand,
+    },
+}
+
+/// Aktionen für `merge-tracks google-auth`.
+#[derive(Debug, Subcommand)]
+pub enum GoogleAuthCommand {
+    /// Startet den OAuth2-Loopback-Login (PKCE S256) und speichert Tokens im System-Keyring.
+    Login {
+        /// Pfad zur `client_secret_*.json` (Typ „Desktop-App“) aus der Google Cloud Console.
+        #[arg(
+            long,
+            value_name = "FILE",
+            conflicts_with_all = ["client_id", "client_secret_stdin"]
+        )]
+        credentials: Option<PathBuf>,
+        /// Google-OAuth2-Client-ID (Alternative zu `--credentials`).
+        #[arg(long, value_name = "ID", conflicts_with = "credentials")]
+        client_id: Option<String>,
+        /// Liest das optionale OAuth2-Client-Secret als eine Zeile von `stdin`.
+        #[arg(long, conflicts_with = "credentials")]
+        client_secret_stdin: bool,
+        /// Öffnet den Browser nicht automatisch, sondern gibt die Login-URL nur aus.
+        #[arg(long)]
+        no_browser: bool,
+        /// Wartezeit auf die Browser-Rückmeldung in Sekunden.
+        #[arg(long, value_name = "SECS", default_value_t = DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS)]
+        timeout: u64,
+    },
+    /// Zeigt den Status der gespeicherten Google-Docs-OAuth2-Anmeldung (ohne Geheimnisse).
+    Status,
+    /// Widerruft das gespeicherte Token bei Google und löscht es aus dem System-Keyring.
+    Logout {
+        /// Überspringt den Remote-Widerruf bei Google und löscht nur den Keyring-Eintrag.
+        #[arg(long)]
+        local_only: bool,
     },
 }
 
@@ -273,5 +314,83 @@ mod tests {
                 action: ApiKeyCommand::Delete
             })
         ));
+    }
+
+    #[test]
+    fn parses_google_auth_subcommands_and_rejects_conflicts() {
+        let login_file = Cli::try_parse_from([
+            "merge-tracks",
+            "google-auth",
+            "login",
+            "--credentials",
+            "client_secret.json",
+            "--no-browser",
+            "--timeout",
+            "60",
+        ])
+        .expect("login with credentials");
+        assert!(matches!(
+            login_file.command,
+            Some(CliCommand::GoogleAuth {
+                action: GoogleAuthCommand::Login {
+                    credentials: Some(_),
+                    client_id: None,
+                    client_secret_stdin: false,
+                    no_browser: true,
+                    timeout: 60,
+                }
+            })
+        ));
+
+        let login_id = Cli::try_parse_from([
+            "merge-tracks",
+            "google-auth",
+            "login",
+            "--client-id",
+            "my-client-id",
+            "--client-secret-stdin",
+        ])
+        .expect("login with client id");
+        assert!(matches!(
+            login_id.command,
+            Some(CliCommand::GoogleAuth {
+                action: GoogleAuthCommand::Login {
+                    client_id: Some(_),
+                    client_secret_stdin: true,
+                    ..
+                }
+            })
+        ));
+
+        let status = Cli::try_parse_from(["merge-tracks", "google-auth", "status"])
+            .expect("google-auth status");
+        assert!(matches!(
+            status.command,
+            Some(CliCommand::GoogleAuth {
+                action: GoogleAuthCommand::Status
+            })
+        ));
+
+        let logout = Cli::try_parse_from(["merge-tracks", "google-auth", "logout", "--local-only"])
+            .expect("google-auth logout");
+        assert!(matches!(
+            logout.command,
+            Some(CliCommand::GoogleAuth {
+                action: GoogleAuthCommand::Logout { local_only: true }
+            })
+        ));
+
+        assert!(
+            Cli::try_parse_from([
+                "merge-tracks",
+                "google-auth",
+                "login",
+                "--credentials",
+                "a.json",
+                "--client-id",
+                "id",
+            ])
+            .is_err()
+        );
     }
 }

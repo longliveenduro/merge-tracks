@@ -31,6 +31,12 @@ pub const GEMINI_API_KEY_ACCOUNT: &str = "gemini-api-key";
 /// Nutzerfreundliches Label für den Eintrag in Keyring-Verwaltungen (z. B. Seahorse).
 pub const GEMINI_API_KEY_LABEL: &str = "merge-tracks: Gemini API Key";
 
+/// Account-Attribut für Google-Docs-OAuth2-Anmeldedaten.
+pub const GOOGLE_OAUTH_ACCOUNT: &str = "google-oauth2";
+
+/// Nutzerfreundliches Label für den Google-Docs-OAuth2-Eintrag in Keyring-Verwaltungen.
+pub const GOOGLE_OAUTH_LABEL: &str = "merge-tracks: Google Docs OAuth2";
+
 /// Erzeugt die eindeutigen Such- und Speicherattribute für den Gemini-API-Schlüssel.
 #[must_use]
 pub const fn gemini_attributes() -> [(&'static str, &'static str); 3] {
@@ -38,6 +44,16 @@ pub const fn gemini_attributes() -> [(&'static str, &'static str); 3] {
         (oo7::XDG_SCHEMA_ATTRIBUTE, KEYRING_SCHEMA),
         ("application", KEYRING_APPLICATION),
         ("account", GEMINI_API_KEY_ACCOUNT),
+    ]
+}
+
+/// Erzeugt die eindeutigen Such- und Speicherattribute für Google-Docs-OAuth2-Daten.
+#[must_use]
+pub const fn google_oauth_attributes() -> [(&'static str, &'static str); 3] {
+    [
+        (oo7::XDG_SCHEMA_ATTRIBUTE, KEYRING_SCHEMA),
+        ("application", KEYRING_APPLICATION),
+        ("account", GOOGLE_OAUTH_ACCOUNT),
     ]
 }
 
@@ -212,7 +228,7 @@ impl ApiKeyStore for SystemKeyring {
     }
 }
 
-async fn open_system_keyring() -> Result<oo7::Keyring, KeyringError> {
+pub(crate) async fn open_system_keyring() -> Result<oo7::Keyring, KeyringError> {
     match open_dbus_keyring().await {
         Ok(keyring) => Ok(keyring),
         Err(dbus_err) if is_dbus_unavailable(&dbus_err) && oo7::ashpd::is_sandboxed().await => {
@@ -242,7 +258,10 @@ const fn is_dbus_unavailable(err: &oo7::dbus::Error) -> bool {
     )
 }
 
-async fn has_in_oo7(keyring: &oo7::Keyring) -> Result<bool, KeyringError> {
+pub(crate) async fn has_secret_in_oo7(
+    keyring: &oo7::Keyring,
+    attrs: &[(&str, &str)],
+) -> Result<bool, KeyringError> {
     if let oo7::Keyring::DBus(collection) = keyring {
         let locked = collection
             .is_locked()
@@ -254,22 +273,23 @@ async fn has_in_oo7(keyring: &oo7::Keyring) -> Result<bool, KeyringError> {
             });
         }
     }
-    let attrs = gemini_attributes();
     let items = keyring
-        .search_items(&attrs.as_slice())
+        .search_items(&attrs)
         .await
         .map_err(|err| classify_oo7_error("Suchen", &err))?;
     Ok(!items.is_empty())
 }
 
-async fn load_from_oo7(keyring: &oo7::Keyring) -> Result<Option<ApiKey>, KeyringError> {
+pub(crate) async fn load_secret_text_from_oo7(
+    keyring: &oo7::Keyring,
+    attrs: &[(&str, &str)],
+) -> Result<Option<String>, KeyringError> {
     keyring
         .unlock()
         .await
         .map_err(|err| classify_oo7_error("Entsperren", &err))?;
-    let attrs = gemini_attributes();
     let items = keyring
-        .search_items(&attrs.as_slice())
+        .search_items(&attrs)
         .await
         .map_err(|err| classify_oo7_error("Suchen", &err))?;
     let Some(item) = items.into_iter().next() else {
@@ -280,7 +300,64 @@ async fn load_from_oo7(keyring: &oo7::Keyring) -> Result<Option<ApiKey>, Keyring
         .secret()
         .await
         .map_err(|err| classify_oo7_error("Lesen", &err))?;
-    decode_secret_api_key(&secret).map(Some)
+    decode_secret_utf8(&secret).map(Some)
+}
+
+pub(crate) async fn save_secret_text_to_oo7(
+    keyring: &oo7::Keyring,
+    label: &str,
+    attrs: &[(&str, &str)],
+    value: &str,
+) -> Result<(), KeyringError> {
+    keyring
+        .unlock()
+        .await
+        .map_err(|err| classify_oo7_error("Entsperren", &err))?;
+    keyring
+        .create_item(label, &attrs, oo7::Secret::text(value), true)
+        .await
+        .map_err(|err| classify_oo7_error("Speichern", &err))?;
+    Ok(())
+}
+
+pub(crate) async fn delete_secret_from_oo7(
+    keyring: &oo7::Keyring,
+    attrs: &[(&str, &str)],
+) -> Result<bool, KeyringError> {
+    keyring
+        .unlock()
+        .await
+        .map_err(|err| classify_oo7_error("Entsperren", &err))?;
+    let items = keyring
+        .search_items(&attrs)
+        .await
+        .map_err(|err| classify_oo7_error("Suchen", &err))?;
+    if items.is_empty() {
+        return Ok(false);
+    }
+    for item in items {
+        item.delete()
+            .await
+            .map_err(|err| classify_oo7_error("Löschen", &err))?;
+    }
+    Ok(true)
+}
+
+async fn has_in_oo7(keyring: &oo7::Keyring) -> Result<bool, KeyringError> {
+    let attrs = gemini_attributes();
+    has_secret_in_oo7(keyring, &attrs).await
+}
+
+async fn load_from_oo7(keyring: &oo7::Keyring) -> Result<Option<ApiKey>, KeyringError> {
+    let attrs = gemini_attributes();
+    let Some(text) = load_secret_text_from_oo7(keyring, &attrs).await? else {
+        return Ok(None);
+    };
+    ApiKey::new(text)
+        .map(Some)
+        .map_err(|err| KeyringError::InvalidSecret {
+            reason: err.to_string(),
+        })
 }
 
 async fn unlock_item_if_needed(item: &oo7::Item) -> Result<(), KeyringError> {
@@ -296,52 +373,21 @@ async fn unlock_item_if_needed(item: &oo7::Item) -> Result<(), KeyringError> {
     Ok(())
 }
 
-fn decode_secret_api_key(secret: &oo7::Secret) -> Result<ApiKey, KeyringError> {
+fn decode_secret_utf8(secret: &oo7::Secret) -> Result<String, KeyringError> {
     let text = std::str::from_utf8(secret.as_bytes()).map_err(|_| KeyringError::InvalidSecret {
         reason: "Gespeicherter Eintrag ist kein gültiges UTF-8".to_owned(),
     })?;
-    ApiKey::new(text).map_err(|err| KeyringError::InvalidSecret {
-        reason: err.to_string(),
-    })
+    Ok(text.to_owned())
 }
 
 async fn save_to_oo7(keyring: &oo7::Keyring, api_key: &ApiKey) -> Result<(), KeyringError> {
-    keyring
-        .unlock()
-        .await
-        .map_err(|err| classify_oo7_error("Entsperren", &err))?;
     let attrs = gemini_attributes();
-    keyring
-        .create_item(
-            GEMINI_API_KEY_LABEL,
-            &attrs.as_slice(),
-            oo7::Secret::text(api_key.expose()),
-            true,
-        )
-        .await
-        .map_err(|err| classify_oo7_error("Speichern", &err))?;
-    Ok(())
+    save_secret_text_to_oo7(keyring, GEMINI_API_KEY_LABEL, &attrs, api_key.expose()).await
 }
 
 async fn delete_from_oo7(keyring: &oo7::Keyring) -> Result<bool, KeyringError> {
-    keyring
-        .unlock()
-        .await
-        .map_err(|err| classify_oo7_error("Entsperren", &err))?;
     let attrs = gemini_attributes();
-    let items = keyring
-        .search_items(&attrs.as_slice())
-        .await
-        .map_err(|err| classify_oo7_error("Suchen", &err))?;
-    if items.is_empty() {
-        return Ok(false);
-    }
-    for item in items {
-        item.delete()
-            .await
-            .map_err(|err| classify_oo7_error("Löschen", &err))?;
-    }
-    Ok(true)
+    delete_secret_from_oo7(keyring, &attrs).await
 }
 
 fn classify_oo7_error(operation: &'static str, err: &oo7::Error) -> KeyringError {
@@ -821,6 +867,46 @@ mod tests {
             load_from_oo7(&keyring).await,
             Err(KeyringError::InvalidSecret { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn gemini_and_google_oauth_entries_coexist_independently_in_oo7() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let keyring = open_temp_file_keyring(dir.path()).await;
+        let oauth_attrs = google_oauth_attributes();
+
+        let key = ApiKey::new("gm-coexist-key").expect("key");
+        save_to_oo7(&keyring, &key).await.expect("save gemini");
+        save_secret_text_to_oo7(&keyring, GOOGLE_OAUTH_LABEL, &oauth_attrs, "{\"ok\":true}")
+            .await
+            .expect("save oauth");
+
+        assert!(has_in_oo7(&keyring).await.expect("has gemini"));
+        assert!(
+            has_secret_in_oo7(&keyring, &oauth_attrs)
+                .await
+                .expect("has oauth")
+        );
+
+        assert!(
+            delete_secret_from_oo7(&keyring, &oauth_attrs)
+                .await
+                .expect("delete oauth")
+        );
+        assert!(has_in_oo7(&keyring).await.expect("gemini intact"));
+        assert!(
+            !has_secret_in_oo7(&keyring, &oauth_attrs)
+                .await
+                .expect("oauth removed")
+        );
+        assert_eq!(
+            load_from_oo7(&keyring)
+                .await
+                .expect("load gemini")
+                .expect("present")
+                .expose(),
+            "gm-coexist-key"
+        );
     }
 
     #[test]

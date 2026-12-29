@@ -8,6 +8,7 @@ pub mod audio;
 pub mod config;
 pub mod discovery;
 pub mod ffmpeg;
+pub mod google_oauth;
 pub mod keyring;
 pub mod last_inputs;
 pub mod llm;
@@ -39,11 +40,24 @@ pub use ffmpeg::{
     build_ffmpeg_command, build_filter_graph, export_merge_plan, export_merge_plan_with_progress,
     parse_progress_output, resolve_plan_output_path,
 };
+pub use google_oauth::{
+    AuthorizationCallback, DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS, DEFAULT_OAUTH_HTTP_TIMEOUT_SECS,
+    DEFAULT_TOKEN_EXPIRY_LEEWAY_SECS, GOOGLE_DRIVE_EXPORT_BASE_URL, GOOGLE_DRIVE_READONLY_SCOPE,
+    GOOGLE_OAUTH_AUTH_URL, GOOGLE_OAUTH_CLIENT_ID_ENV, GOOGLE_OAUTH_CLIENT_SECRET_ENV,
+    GOOGLE_OAUTH_REVOKE_URL, GOOGLE_OAUTH_STORAGE_SCHEMA_VERSION, GOOGLE_OAUTH_TOKEN_URL,
+    GoogleOAuthClientCredentials, GoogleOAuthEndpoints, GoogleOAuthError, GoogleOAuthStore,
+    GoogleOAuthTokenSummary, InMemoryGoogleOAuthStore, LoopbackAuthorizationSession, PkcePair,
+    StoredGoogleOAuth, build_drive_export_url, complete_loopback_login, current_unix_secs,
+    exchange_authorization_code, generate_oauth_state, probe_google_oauth_availability,
+    read_env_google_oauth_client_credentials, refresh_access_token, resolve_valid_access_token,
+    revoke_google_oauth_token,
+};
 pub use keyring::{
     ApiKeyResolutionError, ApiKeySource, ApiKeyStore, GEMINI_API_KEY_ACCOUNT, GEMINI_API_KEY_LABEL,
-    InMemoryApiKeyStore, KEYRING_APPLICATION, KEYRING_SCHEMA, KeyringAvailability, KeyringError,
-    ResolvedApiKey, SimulatedKeyringFailure, SystemKeyring, gemini_attributes,
-    probe_keyring_availability, read_env_api_key, resolve_gemini_api_key,
+    GOOGLE_OAUTH_ACCOUNT, GOOGLE_OAUTH_LABEL, InMemoryApiKeyStore, KEYRING_APPLICATION,
+    KEYRING_SCHEMA, KeyringAvailability, KeyringError, ResolvedApiKey, SimulatedKeyringFailure,
+    SystemKeyring, gemini_attributes, google_oauth_attributes, probe_keyring_availability,
+    read_env_api_key, resolve_gemini_api_key,
 };
 pub use last_inputs::{
     LAST_INPUTS_FILENAME, LastInputs, default_last_inputs_path, load_last_inputs, save_last_inputs,
@@ -64,8 +78,9 @@ pub use model::{
 pub use pipeline::{
     AnalysisOutcome, AnalyzeRequest, PipelineError, PipelineEvent, PipelineStage, PipelineWarning,
     PlanFormat, RunExportRequest, TranscriptInput, UserConfigSource, analyze_and_build_plan,
-    analyze_with_config, export_validated_plan, load_merge_plan, load_pipeline_config,
-    prepare_plan_export, resolve_output_path, save_merge_plan, validate_plan_for_auto_export,
+    analyze_and_build_plan_with_oauth, analyze_with_config, analyze_with_config_with_oauth,
+    export_validated_plan, load_merge_plan, load_pipeline_config, prepare_plan_export,
+    resolve_output_path, save_merge_plan, validate_plan_for_auto_export,
 };
 pub use preview::{
     DEFAULT_PREVIEW_WINDOW_SEC, PreviewClip, PreviewOptions, PreviewSpec, PreviewTarget,
@@ -86,12 +101,13 @@ pub use snapper::{
 pub use transcript::{
     ChapterAlternative, ChapterEntry, ChapterKind, ChapterSection, DEFAULT_BONUS_HEADINGS,
     DEFAULT_HTTP_TIMEOUT_SECS, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_TRANSCRIPT_BYTES, FetchOptions,
-    GOOGLE_DOCS_HOST, GoogleDocRef, RawTranscript, SUPPORTED_LOCAL_EXTENSIONS, TranscriptDocument,
-    TranscriptError, TranscriptParseOptions, TranscriptSource, TranscriptSourceSpec,
-    TranscriptWarning, classify_transcript_source, fetch_and_parse_transcript, fetch_google_doc,
-    fetch_transcript, is_google_doc_url, load_local_transcript, load_local_transcript_with_limit,
-    normalize_transcript_text, parse_google_doc_url, parse_transcript, parse_transcript_str,
-    strip_prompt_blocks,
+    GOOGLE_DOCS_HOST, GoogleDocAuth, GoogleDocRef, RawTranscript, SUPPORTED_LOCAL_EXTENSIONS,
+    TranscriptDocument, TranscriptError, TranscriptParseOptions, TranscriptSource,
+    TranscriptSourceSpec, TranscriptWarning, classify_transcript_source,
+    fetch_and_parse_transcript, fetch_and_parse_transcript_with_oauth, fetch_google_doc,
+    fetch_google_doc_with_oauth, fetch_transcript, fetch_transcript_with_oauth, is_google_doc_url,
+    load_local_transcript, load_local_transcript_with_limit, normalize_transcript_text,
+    parse_google_doc_url, parse_transcript, parse_transcript_str, strip_prompt_blocks,
 };
 
 pub use user_config::{
@@ -122,6 +138,10 @@ pub enum CoreError {
     /// Fehler beim Erstellen des `ffmpeg`-Filter-Graphs oder beim Audio-Export.
     #[error(transparent)]
     Ffmpeg(#[from] ffmpeg::FfmpegError),
+
+    /// Fehler bei Google-Docs-OAuth2-Anmeldung, Token-Refresh oder Widerruf.
+    #[error(transparent)]
+    GoogleOAuth(#[from] google_oauth::GoogleOAuthError),
 
     /// Fehler beim Zugriff auf den System-Keyring.
     #[error(transparent)]
@@ -221,6 +241,15 @@ mod tests {
         let expected = ffmpeg_err.to_string();
         let core_err = CoreError::from(ffmpeg_err);
         assert!(matches!(core_err, CoreError::Ffmpeg(_)));
+        assert_eq!(core_err.to_string(), expected);
+    }
+
+    #[test]
+    fn google_oauth_error_converts_into_core_error() {
+        let oauth_err = GoogleOAuthError::StateMismatch;
+        let expected = oauth_err.to_string();
+        let core_err = CoreError::from(oauth_err);
+        assert!(matches!(core_err, CoreError::GoogleOAuth(_)));
         assert_eq!(core_err.to_string(), expected);
     }
 

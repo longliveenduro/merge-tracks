@@ -35,8 +35,8 @@ use crate::snapper::{
     SplitValidationMode, apply_to_merge_plan, validate_merge_plan_splits,
 };
 use crate::transcript::{
-    ChapterEntry, ChapterSection, FetchOptions, TranscriptDocument, TranscriptError,
-    TranscriptParseOptions, TranscriptSource, fetch_and_parse_transcript,
+    ChapterEntry, ChapterSection, FetchOptions, GoogleDocAuth, TranscriptDocument, TranscriptError,
+    TranscriptParseOptions, TranscriptSource, fetch_and_parse_transcript_with_oauth,
     load_local_transcript_with_limit, parse_transcript,
 };
 
@@ -388,6 +388,19 @@ pub fn load_pipeline_config(
 pub async fn analyze_and_build_plan<F>(
     request: &AnalyzeRequest,
     analyzer: &dyn LlmAnalyzer,
+    on_event: F,
+) -> Result<AnalysisOutcome, PipelineError>
+where
+    F: FnMut(PipelineEvent),
+{
+    analyze_and_build_plan_with_oauth(request, analyzer, None, on_event).await
+}
+
+/// Lädt die Konfiguration und führt die Analyse inkl. optionalem OAuth2-Fallback für private Google Docs aus.
+pub async fn analyze_and_build_plan_with_oauth<F>(
+    request: &AnalyzeRequest,
+    analyzer: &dyn LlmAnalyzer,
+    google_oauth: Option<&GoogleDocAuth<'_>>,
     mut on_event: F,
 ) -> Result<AnalysisOutcome, PipelineError>
 where
@@ -408,7 +421,7 @@ where
         PipelineStage::ConfigLoading,
         format!("Konfiguration geladen (Modell: {})", config.llm.model),
     );
-    analyze_with_config(config, request, analyzer, on_event).await
+    analyze_with_config_with_oauth(config, request, analyzer, google_oauth, on_event).await
 }
 
 /// Führt die Analyse-Pipeline mit einer bereits geladenen [`Config`] aus.
@@ -416,6 +429,20 @@ pub async fn analyze_with_config<F>(
     config: Config,
     request: &AnalyzeRequest,
     analyzer: &dyn LlmAnalyzer,
+    on_event: F,
+) -> Result<AnalysisOutcome, PipelineError>
+where
+    F: FnMut(PipelineEvent),
+{
+    analyze_with_config_with_oauth(config, request, analyzer, None, on_event).await
+}
+
+/// Führt die Analyse-Pipeline mit geladener [`Config`] und optionalem OAuth2-Fallback aus.
+pub async fn analyze_with_config_with_oauth<F>(
+    config: Config,
+    request: &AnalyzeRequest,
+    analyzer: &dyn LlmAnalyzer,
+    google_oauth: Option<&GoogleDocAuth<'_>>,
     mut on_event: F,
 ) -> Result<AnalysisOutcome, PipelineError>
 where
@@ -423,7 +450,8 @@ where
 {
     let mut warnings = Vec::new();
     let (discovery, inspected_tracks, transcript_doc) =
-        prepare_analysis_inputs(&config, request, &mut warnings, &mut on_event).await?;
+        prepare_analysis_inputs(&config, request, google_oauth, &mut warnings, &mut on_event)
+            .await?;
     let audio_inputs: Vec<AudioInput> = inspected_tracks
         .iter()
         .map(AudioInput::from_track_info)
@@ -454,6 +482,7 @@ where
 async fn prepare_analysis_inputs<F>(
     config: &Config,
     request: &AnalyzeRequest,
+    google_oauth: Option<&GoogleDocAuth<'_>>,
     warnings: &mut Vec<PipelineWarning>,
     on_event: &mut F,
 ) -> Result<(DiscoveryResult, Vec<TrackInfo>, Option<TranscriptDocument>), PipelineError>
@@ -463,7 +492,8 @@ where
     check_tools_stage(&request.audio_tools, on_event).await?;
     let discovery = discovery_stage(request, warnings, on_event)?;
     let tracks = inspect_audio_stage(request, &discovery, config, warnings, on_event).await?;
-    let transcript = fetch_transcript_stage(request, config, warnings, on_event).await?;
+    let transcript =
+        fetch_transcript_stage(request, config, google_oauth, warnings, on_event).await?;
     Ok((discovery, tracks, transcript))
 }
 
@@ -739,6 +769,7 @@ where
 async fn fetch_transcript_stage<F>(
     request: &AnalyzeRequest,
     config: &Config,
+    google_oauth: Option<&GoogleDocAuth<'_>>,
     warnings: &mut Vec<PipelineWarning>,
     on_event: &mut F,
 ) -> Result<Option<TranscriptDocument>, PipelineError>
@@ -761,7 +792,8 @@ where
     );
     let parse_options = TranscriptParseOptions::from_config(config);
     let document =
-        load_and_parse_transcript(source, &request.fetch_options, &parse_options).await?;
+        load_and_parse_transcript(source, &request.fetch_options, &parse_options, google_oauth)
+            .await?;
     for warning in &document.warnings {
         record_warning(
             warnings,
@@ -786,11 +818,16 @@ async fn load_and_parse_transcript(
     source: &TranscriptInput,
     fetch_options: &FetchOptions,
     parse_options: &TranscriptParseOptions,
+    google_oauth: Option<&GoogleDocAuth<'_>>,
 ) -> Result<TranscriptDocument, PipelineError> {
     match source {
-        TranscriptInput::UrlOrPath(raw) => {
-            Ok(fetch_and_parse_transcript(raw, fetch_options, parse_options).await?)
-        }
+        TranscriptInput::UrlOrPath(raw) => Ok(fetch_and_parse_transcript_with_oauth(
+            raw,
+            fetch_options,
+            parse_options,
+            google_oauth,
+        )
+        .await?),
         TranscriptInput::LocalFile(path) => {
             let raw = load_local_transcript_with_limit(path, fetch_options.max_bytes)?;
             Ok(parse_transcript(&raw, parse_options)?)

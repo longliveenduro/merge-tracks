@@ -17,7 +17,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use reqwest::header::{CONTENT_TYPE, LOCATION};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response, StatusCode};
 use schemars::JsonSchema;
@@ -25,6 +25,11 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::config::{Config, MetadataDefaults};
+use crate::google_oauth::{
+    GoogleOAuthEndpoints, GoogleOAuthError, GoogleOAuthStore, StoredGoogleOAuth,
+    build_drive_export_url, is_loopback_host, refresh_access_token, resolve_valid_access_token,
+};
+use crate::keyring::KeyringError;
 
 /// Hostname für Google-Docs-URLs.
 pub const GOOGLE_DOCS_HOST: &str = "docs.google.com";
@@ -115,12 +120,53 @@ pub enum TranscriptError {
 
     /// Das Google Doc erfordert eine Anmeldung bzw. ist nicht öffentlich geteilt.
     #[error(
-        "Google Doc '{url}' ist nicht öffentlich zugänglich ({reason}). Bitte das Dokument per Link freigeben oder eine lokale .txt-/.md-Datei verwenden. Unterstützung für private Google Docs via OAuth2 ist in Issue #16 (T14) geplant."
+        "Google Doc '{url}' ist nicht öffentlich zugänglich ({reason}). Bitte das Dokument per Link freigeben, für private Google Docs einmalig `merge-tracks google-auth login` ausführen (siehe docs/GOOGLE_OAUTH2.md) oder eine lokale .txt-/.md-Datei verwenden."
     )]
     AuthenticationRequired {
         /// Betroffene URL.
         url: String,
         /// Erkannte Ursache (z. B. HTTP 403 oder Login-Redirect).
+        reason: String,
+    },
+
+    /// Für den Zugriff auf ein privates Google Doc ist kein System-Keyring verfügbar.
+    #[error(
+        "Google Doc '{url}' ist privat, aber der System-Keyring für gespeicherte OAuth2-Tokens ist nicht verfügbar ({reason}). Bitte das Dokument per Link freigeben oder eine lokale .txt-/.md-Datei verwenden."
+    )]
+    OAuthKeyringUnavailable {
+        /// Betroffene URL.
+        url: String,
+        /// Ursache aus dem Keyring-Backend.
+        reason: String,
+    },
+
+    /// Beim Auflösen oder Erneuern der Google-OAuth2-Anmeldung trat ein Fehler auf.
+    #[error("OAuth2-Zugriff für Google Doc '{url}' fehlgeschlagen: {source}")]
+    OAuthFailed {
+        /// Betroffene URL.
+        url: String,
+        /// Ursprünglicher OAuth2-/Keyring-Fehler.
+        #[source]
+        source: GoogleOAuthError,
+    },
+
+    /// Das private Google Doc überschreitet das 10-MB-Exportlimit der Drive Export-API.
+    #[error(
+        "Google Doc '{url}' überschreitet das Exportlimit von 10 MB der Google Drive Export-API (`exportSizeLimitExceeded`). Bitte das Dokument in Google Docs lokal als .txt herunterladen und per --transcript-file übergeben."
+    )]
+    DriveExportSizeLimitExceeded {
+        /// Betroffene URL.
+        url: String,
+    },
+
+    /// Die Google Drive Export-API lehnte den Zugriff mit HTTP 403 ab.
+    #[error(
+        "Google Drive Export-API verweigerte den Zugriff auf '{url}' ({reason}). Bitte prüfen, ob die Google Drive API im Cloud-Projekt aktiviert ist, der Scope `drive.readonly` gewährt wurde und das angemeldete Konto Leserechte besitzt."
+    )]
+    DriveApiAccessDenied {
+        /// Betroffene URL.
+        url: String,
+        /// Kurze Fehlerbeschreibung (ohne Geheimnisse).
         reason: String,
     },
 
@@ -699,14 +745,51 @@ pub fn load_local_transcript_with_limit(
     })
 }
 
+/// OAuth2-Konfiguration für den optionalen Fallback-Abruf privater Google Docs.
+#[derive(Debug, Clone)]
+pub struct GoogleDocAuth<'a> {
+    /// Keyring-Store für gespeicherte Google-OAuth2-Tokens.
+    pub store: &'a dyn GoogleOAuthStore,
+    /// Konfigurierbare Endpunkt-URLs (Standard: Google-Produktionsendpunkte).
+    pub endpoints: GoogleOAuthEndpoints,
+}
+
+impl<'a> GoogleDocAuth<'a> {
+    /// Erstellt eine Konfiguration mit den offiziellen Google-Endpunkten.
+    #[must_use]
+    pub fn new(store: &'a dyn GoogleOAuthStore) -> Self {
+        Self {
+            store,
+            endpoints: GoogleOAuthEndpoints::default(),
+        }
+    }
+
+    /// Erstellt eine Konfiguration mit expliziten Endpunkt-URLs (z. B. für Tests).
+    #[must_use]
+    pub fn with_endpoints(
+        store: &'a dyn GoogleOAuthStore,
+        endpoints: GoogleOAuthEndpoints,
+    ) -> Self {
+        Self { store, endpoints }
+    }
+}
+
 /// Ruft ein öffentlich zugängliches Google Doc als Klartext-Transcript ab.
 pub async fn fetch_google_doc(
     url: &str,
     options: &FetchOptions,
 ) -> Result<RawTranscript, TranscriptError> {
+    fetch_google_doc_with_oauth(url, options, None).await
+}
+
+/// Ruft ein Google Doc öffentlich ab und nutzt bei `AuthenticationRequired` optional OAuth2.
+pub async fn fetch_google_doc_with_oauth(
+    url: &str,
+    options: &FetchOptions,
+    oauth: Option<&GoogleDocAuth<'_>>,
+) -> Result<RawTranscript, TranscriptError> {
     let doc_ref = parse_google_doc_url(url)?;
-    let export_url = doc_ref.export_url.clone();
-    fetch_export_url(&export_url, TranscriptSource::GoogleDoc(doc_ref), options).await
+    fetch_google_doc_ref_with_oauth(doc_ref, options, oauth).await
 }
 
 /// Lädt ein Transcript entweder aus einem Google-Doc-Link oder einer lokalen Datei.
@@ -714,10 +797,18 @@ pub async fn fetch_transcript(
     source: &str,
     options: &FetchOptions,
 ) -> Result<RawTranscript, TranscriptError> {
+    fetch_transcript_with_oauth(source, options, None).await
+}
+
+/// Lädt ein Transcript aus einem Google-Doc-Link (inkl. optionalem OAuth2-Fallback) oder lokal.
+pub async fn fetch_transcript_with_oauth(
+    source: &str,
+    options: &FetchOptions,
+    oauth: Option<&GoogleDocAuth<'_>>,
+) -> Result<RawTranscript, TranscriptError> {
     match classify_transcript_source(source)? {
         TranscriptSourceSpec::GoogleDoc(doc_ref) => {
-            let export_url = doc_ref.export_url.clone();
-            fetch_export_url(&export_url, TranscriptSource::GoogleDoc(doc_ref), options).await
+            fetch_google_doc_ref_with_oauth(doc_ref, options, oauth).await
         }
         TranscriptSourceSpec::LocalFile(path) => {
             load_local_transcript_with_limit(&path, options.max_bytes)
@@ -731,7 +822,17 @@ pub async fn fetch_and_parse_transcript(
     fetch_options: &FetchOptions,
     parse_options: &TranscriptParseOptions,
 ) -> Result<TranscriptDocument, TranscriptError> {
-    let raw = fetch_transcript(source, fetch_options).await?;
+    fetch_and_parse_transcript_with_oauth(source, fetch_options, parse_options, None).await
+}
+
+/// Lädt (mit optionalem OAuth2-Fallback für private Google Docs) und parst ein Transcript.
+pub async fn fetch_and_parse_transcript_with_oauth(
+    source: &str,
+    fetch_options: &FetchOptions,
+    parse_options: &TranscriptParseOptions,
+    oauth: Option<&GoogleDocAuth<'_>>,
+) -> Result<TranscriptDocument, TranscriptError> {
+    let raw = fetch_transcript_with_oauth(source, fetch_options, oauth).await?;
     parse_transcript(&raw, parse_options)
 }
 
@@ -952,6 +1053,201 @@ fn validate_local_file(path: &Path, max_bytes: usize) -> Result<(), TranscriptEr
 // HTTP-Abruf mit expliziter Redirect- und Login-Erkennung
 // ---------------------------------------------------------------------------
 
+async fn fetch_google_doc_ref_with_oauth(
+    doc_ref: GoogleDocRef,
+    options: &FetchOptions,
+    oauth: Option<&GoogleDocAuth<'_>>,
+) -> Result<RawTranscript, TranscriptError> {
+    let export_url = doc_ref.export_url.clone();
+    let original_url = doc_ref.original_url.clone();
+    let public_result = fetch_export_url(
+        &export_url,
+        TranscriptSource::GoogleDoc(doc_ref.clone()),
+        options,
+    )
+    .await;
+    let Err(TranscriptError::AuthenticationRequired { url, reason }) = public_result else {
+        return public_result;
+    };
+    let Some(auth) = oauth else {
+        return Err(TranscriptError::AuthenticationRequired { url, reason });
+    };
+    let stored = match resolve_stored_token_for_doc(auth, &original_url, options.timeout).await? {
+        Some(token) => token,
+        None => return Err(TranscriptError::AuthenticationRequired { url, reason }),
+    };
+    fetch_via_drive_export_api(doc_ref, &stored, auth, options).await
+}
+
+async fn resolve_stored_token_for_doc(
+    auth: &GoogleDocAuth<'_>,
+    doc_url: &str,
+    timeout: Duration,
+) -> Result<Option<StoredGoogleOAuth>, TranscriptError> {
+    match resolve_valid_access_token(auth.store, &auth.endpoints, timeout).await {
+        Ok(stored) => Ok(stored),
+        Err(GoogleOAuthError::Keyring(KeyringError::Unavailable { reason })) => {
+            Err(TranscriptError::OAuthKeyringUnavailable {
+                url: doc_url.to_owned(),
+                reason,
+            })
+        }
+        Err(source) => Err(TranscriptError::OAuthFailed {
+            url: doc_url.to_owned(),
+            source,
+        }),
+    }
+}
+
+async fn fetch_via_drive_export_api(
+    doc_ref: GoogleDocRef,
+    stored: &StoredGoogleOAuth,
+    auth: &GoogleDocAuth<'_>,
+    options: &FetchOptions,
+) -> Result<RawTranscript, TranscriptError> {
+    let drive_url = build_drive_export_url(&auth.endpoints.drive_export_base_url, &doc_ref.doc_id)
+        .map_err(|source| TranscriptError::OAuthFailed {
+            url: doc_ref.original_url.clone(),
+            source,
+        })?;
+    let client = build_http_client(&drive_url, options)?;
+    let response = send_drive_export_get(
+        &client,
+        &drive_url,
+        stored.access_token(),
+        &doc_ref.original_url,
+    )
+    .await?;
+    if response.status() == StatusCode::UNAUTHORIZED && stored.has_refresh_token() {
+        let refreshed =
+            refresh_and_persist_token(stored, auth, &doc_ref.original_url, options).await?;
+        let retry_response = send_drive_export_get(
+            &client,
+            &drive_url,
+            refreshed.access_token(),
+            &doc_ref.original_url,
+        )
+        .await?;
+        return read_drive_export_response(retry_response, doc_ref, options.max_bytes).await;
+    }
+    read_drive_export_response(response, doc_ref, options.max_bytes).await
+}
+
+async fn refresh_and_persist_token(
+    stored: &StoredGoogleOAuth,
+    auth: &GoogleDocAuth<'_>,
+    doc_url: &str,
+    options: &FetchOptions,
+) -> Result<StoredGoogleOAuth, TranscriptError> {
+    let refreshed = refresh_access_token(stored, &auth.endpoints, options.timeout)
+        .await
+        .map_err(|source| TranscriptError::OAuthFailed {
+            url: doc_url.to_owned(),
+            source,
+        })?;
+    auth.store
+        .save_google_oauth(&refreshed)
+        .await
+        .map_err(|err| TranscriptError::OAuthFailed {
+            url: doc_url.to_owned(),
+            source: GoogleOAuthError::Keyring(err),
+        })?;
+    Ok(refreshed)
+}
+
+async fn send_drive_export_get(
+    client: &Client,
+    drive_url: &Url,
+    access_token: &str,
+    original_url: &str,
+) -> Result<Response, TranscriptError> {
+    client
+        .get(drive_url.clone())
+        .header(AUTHORIZATION, format!("Bearer {access_token}"))
+        .send()
+        .await
+        .map_err(|source| TranscriptError::HttpRequest {
+            url: original_url.to_owned(),
+            source,
+        })
+}
+
+async fn read_drive_export_response(
+    response: Response,
+    doc_ref: GoogleDocRef,
+    max_bytes: usize,
+) -> Result<RawTranscript, TranscriptError> {
+    let status = response.status();
+    let url_label = doc_ref.original_url.clone();
+    if status == StatusCode::FORBIDDEN {
+        let bytes = read_response_bytes_limited(response, &url_label, max_bytes)
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&bytes);
+        return Err(classify_drive_forbidden_error(&url_label, &body));
+    }
+    if status == StatusCode::NOT_FOUND {
+        return Err(TranscriptError::DocumentNotFound { url: url_label });
+    }
+    let final_url = Url::parse(&url_label).map_err(|err| TranscriptError::InvalidGoogleDocUrl {
+        url: url_label.clone(),
+        reason: err.to_string(),
+    })?;
+    let text = read_validated_response_text(response, &final_url, max_bytes).await?;
+    Ok(RawTranscript {
+        source: TranscriptSource::GoogleDoc(doc_ref),
+        text: normalize_transcript_text(&text),
+    })
+}
+
+#[derive(Deserialize)]
+struct DriveApiErrorEnvelope {
+    error: Option<DriveApiErrorBody>,
+}
+
+#[derive(Deserialize)]
+struct DriveApiErrorBody {
+    message: Option<String>,
+    #[serde(default)]
+    errors: Vec<DriveApiErrorItem>,
+}
+
+#[derive(Deserialize)]
+struct DriveApiErrorItem {
+    reason: Option<String>,
+}
+
+fn classify_drive_forbidden_error(url: &str, body: &str) -> TranscriptError {
+    let parsed = serde_json::from_str::<DriveApiErrorEnvelope>(body)
+        .ok()
+        .and_then(|env| env.error);
+    let Some(err_body) = parsed else {
+        return TranscriptError::DriveApiAccessDenied {
+            url: url.to_owned(),
+            reason: "HTTP 403".to_owned(),
+        };
+    };
+    let is_size_limit = err_body
+        .errors
+        .iter()
+        .any(|item| item.reason.as_deref() == Some("exportSizeLimitExceeded"));
+    if is_size_limit {
+        return TranscriptError::DriveExportSizeLimitExceeded {
+            url: url.to_owned(),
+        };
+    }
+    let reason = err_body
+        .errors
+        .iter()
+        .find_map(|item| item.reason.clone())
+        .or(err_body.message)
+        .unwrap_or_else(|| "HTTP 403".to_owned());
+    TranscriptError::DriveApiAccessDenied {
+        url: url.to_owned(),
+        reason,
+    }
+}
+
 async fn fetch_export_url(
     export_url: &str,
     source: TranscriptSource,
@@ -1171,10 +1467,6 @@ fn is_redirect_status(status: StatusCode) -> bool {
             | StatusCode::TEMPORARY_REDIRECT
             | StatusCode::PERMANENT_REDIRECT
     )
-}
-
-fn is_loopback_host(host: Option<&str>) -> bool {
-    matches!(host, Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
 }
 
 fn is_login_redirect(url: &Url) -> bool {
@@ -2148,8 +2440,7 @@ Abschließende Gedanken.\r\n";
             ));
             let msg = err.to_string();
             assert!(msg.contains("lokale .txt-/.md-Datei"));
-            assert!(msg.contains("OAuth2"));
-            assert!(msg.contains("#16"));
+            assert!(msg.contains("google-auth login"));
             let _ = handle.await;
         }
 
@@ -2490,6 +2781,241 @@ Closing words.\n";
                 &TranscriptParseOptions::default()
             ),
             Err(TranscriptError::NoChaptersFound)
+        ));
+    }
+
+    fn oauth_test_doc_ref(base: &str) -> GoogleDocRef {
+        GoogleDocRef {
+            original_url: format!("{base}/document/d/doc_123/edit"),
+            doc_id: "doc_123".to_owned(),
+            export_url: format!("{base}/export"),
+        }
+    }
+
+    fn oauth_test_stored(expires_at_unix: u64, access: &str) -> StoredGoogleOAuth {
+        StoredGoogleOAuth {
+            schema_version: crate::google_oauth::GOOGLE_OAUTH_STORAGE_SCHEMA_VERSION,
+            client_id: "1234567890-abcdef.apps.googleusercontent.com".to_owned(),
+            client_secret: Some("csec".to_owned()),
+            access_token: access.to_owned(),
+            refresh_token: Some("1//rt-1".to_owned()),
+            expires_at_unix,
+            scope: crate::google_oauth::GOOGLE_DRIVE_READONLY_SCOPE.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn public_google_doc_never_touches_oauth_store() {
+        use crate::google_oauth::InMemoryGoogleOAuthStore;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/export"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/plain; charset=utf-8")
+                    .set_body_string("Vorwort\nÖffentlich.\n"),
+            )
+            .mount(&server)
+            .await;
+
+        let store = InMemoryGoogleOAuthStore::empty();
+        let auth = GoogleDocAuth::with_endpoints(
+            &store,
+            GoogleOAuthEndpoints {
+                drive_export_base_url: format!("{}/drive/v3/files", server.uri()),
+                ..GoogleOAuthEndpoints::default()
+            },
+        );
+        let raw = fetch_google_doc_ref_with_oauth(
+            oauth_test_doc_ref(&server.uri()),
+            &FetchOptions::default(),
+            Some(&auth),
+        )
+        .await
+        .expect("public doc succeeds");
+        assert_eq!(raw.text, "Vorwort\nÖffentlich.\n");
+        assert_eq!(store.access_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn private_google_doc_falls_back_to_drive_export_with_valid_token() {
+        use crate::google_oauth::{InMemoryGoogleOAuthStore, current_unix_secs};
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/export"))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "location",
+                "https://accounts.google.com/ServiceLogin?continue=x",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files/doc_123/export"))
+            .and(query_param("mimeType", "text/plain"))
+            .and(header("authorization", "Bearer ya29.valid"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/plain; charset=utf-8")
+                    .set_body_string("\u{FEFF}Vorwort\r\nPrivat.\r\n"),
+            )
+            .mount(&server)
+            .await;
+
+        let store = InMemoryGoogleOAuthStore::with_stored(oauth_test_stored(
+            current_unix_secs() + 600,
+            "ya29.valid",
+        ));
+        let auth = GoogleDocAuth::with_endpoints(
+            &store,
+            GoogleOAuthEndpoints {
+                drive_export_base_url: format!("{}/drive/v3/files", server.uri()),
+                ..GoogleOAuthEndpoints::default()
+            },
+        );
+        let raw = fetch_google_doc_ref_with_oauth(
+            oauth_test_doc_ref(&server.uri()),
+            &FetchOptions::default(),
+            Some(&auth),
+        )
+        .await
+        .expect("private doc succeeds via oauth");
+        assert_eq!(raw.text, "Vorwort\nPrivat.\n");
+    }
+
+    #[tokio::test]
+    async fn private_google_doc_refreshes_on_expiry_and_retries_once_on_401() {
+        use crate::google_oauth::{InMemoryGoogleOAuthStore, current_unix_secs};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/export"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files/doc_123/export"))
+            .and(header("authorization", "Bearer ya29.stale"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.refreshed",
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/drive/v3/files/doc_123/export"))
+            .and(header("authorization", "Bearer ya29.refreshed"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/plain")
+                    .set_body_string("Kapitel 1\nRefreshed.\n"),
+            )
+            .mount(&server)
+            .await;
+
+        let endpoints = GoogleOAuthEndpoints {
+            token_url: format!("{}/token", server.uri()),
+            drive_export_base_url: format!("{}/drive/v3/files", server.uri()),
+            ..GoogleOAuthEndpoints::default()
+        };
+        let store = InMemoryGoogleOAuthStore::with_stored(oauth_test_stored(
+            current_unix_secs() + 600,
+            "ya29.stale",
+        ));
+        let auth = GoogleDocAuth::with_endpoints(&store, endpoints.clone());
+        let raw = fetch_google_doc_ref_with_oauth(
+            oauth_test_doc_ref(&server.uri()),
+            &FetchOptions::default(),
+            Some(&auth),
+        )
+        .await
+        .expect("retry after 401 succeeds");
+        assert_eq!(raw.text, "Kapitel 1\nRefreshed.\n");
+
+        let expired_store = InMemoryGoogleOAuthStore::with_stored(oauth_test_stored(1, "ya29.old"));
+        let auth_exp = GoogleDocAuth::with_endpoints(&expired_store, endpoints);
+        let raw_exp = fetch_google_doc_ref_with_oauth(
+            oauth_test_doc_ref(&server.uri()),
+            &FetchOptions::default(),
+            Some(&auth_exp),
+        )
+        .await
+        .expect("refresh on expiry succeeds");
+        assert_eq!(raw_exp.text, "Kapitel 1\nRefreshed.\n");
+    }
+
+    #[tokio::test]
+    async fn private_google_doc_reports_missing_token_keyring_unavailable_and_drive_403() {
+        use crate::google_oauth::InMemoryGoogleOAuthStore;
+        use crate::keyring::SimulatedKeyringFailure;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/export"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let empty_store = InMemoryGoogleOAuthStore::empty();
+        let auth_empty = GoogleDocAuth::new(&empty_store);
+        let err_missing = fetch_google_doc_ref_with_oauth(
+            oauth_test_doc_ref(&server.uri()),
+            &FetchOptions::default(),
+            Some(&auth_empty),
+        )
+        .await
+        .expect_err("missing token");
+        assert!(matches!(
+            err_missing,
+            TranscriptError::AuthenticationRequired { .. }
+        ));
+        assert!(err_missing.to_string().contains("google-auth login"));
+
+        let unavail_store = InMemoryGoogleOAuthStore::failing(
+            SimulatedKeyringFailure::Unavailable("kein D-Bus".to_owned()),
+        );
+        let auth_unavail = GoogleDocAuth::new(&unavail_store);
+        let err_unavail = fetch_google_doc_ref_with_oauth(
+            oauth_test_doc_ref(&server.uri()),
+            &FetchOptions::default(),
+            Some(&auth_unavail),
+        )
+        .await
+        .expect_err("unavailable keyring");
+        assert!(matches!(
+            err_unavail,
+            TranscriptError::OAuthKeyringUnavailable { .. }
+        ));
+
+        let size_err = classify_drive_forbidden_error(
+            "https://docs.google.com/document/d/x",
+            r#"{"error":{"errors":[{"reason":"exportSizeLimitExceeded"}]}}"#,
+        );
+        assert!(matches!(
+            size_err,
+            TranscriptError::DriveExportSizeLimitExceeded { .. }
+        ));
+        let api_err = classify_drive_forbidden_error(
+            "https://docs.google.com/document/d/x",
+            r#"{"error":{"errors":[{"reason":"accessNotConfigured"}]}}"#,
+        );
+        assert!(matches!(
+            api_err,
+            TranscriptError::DriveApiAccessDenied { reason, .. } if reason == "accessNotConfigured"
         ));
     }
 }

@@ -207,7 +207,7 @@ Unterstützte Platzhalter: `{{transcript_url}}`, `{{transcript_excerpt}}`, `{{tr
 - **Quellen:**
   - Google-Doc-URLs (`https://docs.google.com/document/d/<DOC_ID>/...`): Umwandlung in `https://docs.google.com/document/d/<DOC_ID>/export?format=txt` (MVP für öffentlich per Link geteilte Dokumente).
   - Lokale `.txt`- oder `.md`-Dateien als Offline-Alternative.
-  - Private Google Docs über OAuth2 sind als späteres Erweiterungsticket (T14) vorgesehen.
+  - Private Google Docs werden über den optionalen OAuth2-Loopback-Flow (`PKCE S256`, `google_oauth.rs`, Scope `drive.readonly`, Drive Export-API `files.export?mimeType=text/plain`) mit ausschließlicher Token-Speicherung im System-Keyring (`oo7`) unterstützt („öffentlich zuerst“, OAuth2 als automatischer Fallback bei `AuthenticationRequired`; siehe [`docs/GOOGLE_OAUTH2.md`](GOOGLE_OAUTH2.md)).
 - **Bereinigung & Inhaltsverzeichnis:**
   - Entfernt UTF-8-BOM, normalisiert Zeilenenden (`\r\n` → `\n`).
   - Filtert abgelegte Prompt-Blöcke (`Prompt 1:`, `Prompt 2:`, `Gesprächsverlauf bisher ...`) zuverlässig aus, damit das LLM keinen Prompt-Text als Vorlese-Inhalt fehlinterpretiert.
