@@ -1,6 +1,7 @@
 //! Kommandozeilen-Einstiegspunkt für `merge-tracks`.
 
 mod args;
+mod google_auth_cmd;
 mod keyring_cmd;
 mod logging;
 mod output;
@@ -15,14 +16,19 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use merge_tracks_core::{
     AnalyzeRequest, ApiKeyStore, Config, ConfigOverrides, ExportOptions, FfmpegCommandSpec,
-    GeminiAnalyzer, GeminiConfig, LlmAnalyzer, LlmOverrides, MergePlan, PipelineWarning,
-    RunExportRequest, SplitValidationMode, SystemKeyring, TranscriptInput, UserConfigSource,
-    analyze_with_config, export_validated_plan, load_merge_plan, load_pipeline_config,
-    prepare_plan_export, read_env_api_key, resolve_gemini_api_key, save_merge_plan,
+    GeminiAnalyzer, GeminiConfig, GoogleDocAuth, GoogleOAuthEndpoints, GoogleOAuthStore,
+    LlmAnalyzer, LlmOverrides, MergePlan, PipelineWarning, RunExportRequest, SplitValidationMode,
+    SystemKeyring, TranscriptInput, UserConfigSource, analyze_with_config_with_oauth,
+    export_validated_plan, load_merge_plan, load_pipeline_config, prepare_plan_export,
+    read_env_api_key, read_env_google_oauth_client_credentials, resolve_gemini_api_key,
+    save_merge_plan,
 };
 use tracing::debug;
 
 use args::{Cli, CliCommand};
+use google_auth_cmd::{
+    BrowserOpener, GoogleAuthCommandIo, SystemBrowserOpener, run_google_auth_command,
+};
 use keyring_cmd::{ApiKeyCommandIo, SecretPrompt, TerminalSecretPrompt, run_api_key_command};
 use output::{ProgressPrinter, SummaryContext, format_plan_summary};
 use review::{
@@ -47,8 +53,12 @@ pub struct CliIo<'a, R, W1, W2> {
     pub editor: &'a mut dyn EditorRunner,
     /// Austauschbarer API-Key-Store (produktiv: System-Keyring via `oo7`).
     pub api_key_store: &'a dyn ApiKeyStore,
-    /// Austauschbare verdeckte Passworteingabe für `api-key set`.
+    /// Austauschbarer Google-OAuth2-Store (produktiv: System-Keyring via `oo7`).
+    pub google_oauth_store: &'a dyn GoogleOAuthStore,
+    /// Austauschbare verdeckte Passworteingabe für `api-key set` / `google-auth login`.
     pub secret_prompt: &'a mut dyn SecretPrompt,
+    /// Austauschbarer Browser-Starter für `google-auth login`.
+    pub browser_opener: &'a mut dyn BrowserOpener,
 }
 
 impl<R, W1, W2> fmt::Debug for CliIo<'_, R, W1, W2> {
@@ -58,7 +68,9 @@ impl<R, W1, W2> fmt::Debug for CliIo<'_, R, W1, W2> {
             .field("stdout_is_tty", &self.stdout_is_tty)
             .field("editor", &self.editor)
             .field("api_key_store", &self.api_key_store)
+            .field("google_oauth_store", &self.google_oauth_store)
             .field("secret_prompt", &self.secret_prompt)
+            .field("browser_opener", &self.browser_opener)
             .finish_non_exhaustive()
     }
 }
@@ -85,7 +97,9 @@ async fn main() -> Result<()> {
     let mut stderr = io::stderr();
     let mut editor = SystemEditorRunner;
     let api_key_store = SystemKeyring::new();
+    let google_oauth_store = SystemKeyring::new();
     let mut secret_prompt = TerminalSecretPrompt;
+    let mut browser_opener = SystemBrowserOpener;
     let mut cli_io = CliIo {
         reader: &mut reader,
         stdout: &mut stdout_lock,
@@ -94,7 +108,9 @@ async fn main() -> Result<()> {
         stdout_is_tty,
         editor: &mut editor,
         api_key_store: &api_key_store,
+        google_oauth_store: &google_oauth_store,
         secret_prompt: &mut secret_prompt,
+        browser_opener: &mut browser_opener,
     };
     run_cli_with_io(&cli, None, UserConfigSource::SystemDefault, &mut cli_io).await
 }
@@ -121,6 +137,24 @@ where
         };
         return run_api_key_command(action, io.api_key_store, env_key.as_deref(), &mut cmd_io)
             .await;
+    }
+    if let Some(CliCommand::GoogleAuth { action }) = &cli.command {
+        let env_creds = read_env_google_oauth_client_credentials()?;
+        let mut cmd_io = GoogleAuthCommandIo {
+            reader: io.reader,
+            stdout: io.stdout,
+            stdin_is_tty: io.stdin_is_tty,
+            secret_prompt: io.secret_prompt,
+            browser_opener: io.browser_opener,
+            endpoints: GoogleOAuthEndpoints::default(),
+        };
+        return run_google_auth_command(
+            action,
+            io.google_oauth_store,
+            env_creds.as_ref(),
+            &mut cmd_io,
+        )
+        .await;
     }
     let export_options = ExportOptions::default().with_overwrite(cli.overwrite);
     if let Some(plan_path) = &cli.from_plan {
@@ -268,7 +302,15 @@ where
         ctx.user_config,
         ctx.export_options.clone(),
     );
-    let outcome = run_analysis_with_progress(config, &request, active_analyzer, io.stderr).await?;
+    let google_oauth = GoogleDocAuth::new(io.google_oauth_store);
+    let outcome = run_analysis_with_progress(
+        config,
+        &request,
+        active_analyzer,
+        Some(&google_oauth),
+        io.stderr,
+    )
+    .await?;
     dispatch_analysis_mode(ctx.cli, &audio_dir, outcome, ctx.export_options, io).await
 }
 
@@ -303,13 +345,16 @@ async fn run_analysis_with_progress<W: Write>(
     config: Config,
     request: &AnalyzeRequest,
     analyzer: &dyn LlmAnalyzer,
+    google_oauth: Option<&GoogleDocAuth<'_>>,
     stderr: &mut W,
 ) -> Result<merge_tracks_core::AnalysisOutcome> {
     let mut printer = ProgressPrinter::new(stderr);
-    Ok(analyze_with_config(config, request, analyzer, |event| {
-        printer.handle_event(&event);
-    })
-    .await?)
+    Ok(
+        analyze_with_config_with_oauth(config, request, analyzer, google_oauth, |event| {
+            printer.handle_event(&event);
+        })
+        .await?,
+    )
 }
 
 fn write_summary_and_maybe_export<W: Write>(
@@ -585,11 +630,21 @@ fn resolve_plan_default_dir(cli_dir: Option<&Path>, plan_path: &Path) -> PathBuf
 mod tests {
     use super::*;
     use merge_tracks_core::{
-        ApiKey, InMemoryApiKeyStore, MockLlmAnalyzer, RawMergeSuggestion, SuggestedMetadata,
+        ApiKey, InMemoryApiKeyStore, InMemoryGoogleOAuthStore, MockLlmAnalyzer, RawMergeSuggestion,
+        SuggestedMetadata,
     };
     use std::io::Cursor;
     use std::process::Stdio;
     use tokio::process::Command;
+
+    #[derive(Debug, Default)]
+    struct NoopBrowserOpener;
+
+    impl BrowserOpener for NoopBrowserOpener {
+        fn open_url(&mut self, _url: &str) -> Result<()> {
+            Ok(())
+        }
+    }
 
     #[derive(Debug)]
     struct MockPrompt {
@@ -662,6 +717,7 @@ mod tests {
         let plan_path = dir.path().join("preview-plan.json");
         fs::write(&transcript, "Vorwort\nHallo.\n\nKapitel 1\nText.\n").expect("write transcript");
         let mock = MockLlmAnalyzer::deterministic();
+        let mut editor = MockEditor { new_title: None };
 
         let dry_cli = Cli::parse_from([
             "merge-tracks",
@@ -671,33 +727,9 @@ mod tests {
             transcript.to_str().expect("utf-8"),
             "--dry-run",
         ]);
-        let mut reader = Cursor::new(b"");
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut editor = MockEditor { new_title: None };
-        let store = InMemoryApiKeyStore::empty();
-        let mut prompt = MockPrompt {
-            secret: String::new(),
-        };
-        let mut cli_io = CliIo {
-            reader: &mut reader,
-            stdout: &mut stdout,
-            stderr: &mut stderr,
-            stdin_is_tty: false,
-            stdout_is_tty: false,
-            editor: &mut editor,
-            api_key_store: &store,
-            secret_prompt: &mut prompt,
-        };
-        run_cli_with_io(
-            &dry_cli,
-            Some(&mock),
-            UserConfigSource::Disabled,
-            &mut cli_io,
-        )
-        .await
-        .expect("dry-run should succeed");
-        let out_str = String::from_utf8(stdout).expect("utf-8 stdout");
+        let (out_str, _) = run_test_cli(&dry_cli, Some(&mock), b"", false, &mut editor)
+            .await
+            .expect("dry-run should succeed");
         assert!(out_str.contains("FFmpeg-Befehl:"));
         assert!(out_str.contains("Dry-Run abgeschlossen"));
         assert_eq!(count_mp3_files(dir.path()), 1);
@@ -711,27 +743,9 @@ mod tests {
             "--export-plan",
             plan_path.to_str().expect("utf-8"),
         ]);
-        let mut reader2 = Cursor::new(b"");
-        let mut stdout2 = Vec::new();
-        let mut stderr2 = Vec::new();
-        let mut cli_io2 = CliIo {
-            reader: &mut reader2,
-            stdout: &mut stdout2,
-            stderr: &mut stderr2,
-            stdin_is_tty: false,
-            stdout_is_tty: false,
-            editor: &mut editor,
-            api_key_store: &store,
-            secret_prompt: &mut prompt,
-        };
-        let err = run_cli_with_io(
-            &review_cli,
-            Some(&mock),
-            UserConfigSource::Disabled,
-            &mut cli_io2,
-        )
-        .await
-        .expect_err("non-tty review must fail with hint");
+        let err = run_test_cli(&review_cli, Some(&mock), b"", false, &mut editor)
+            .await
+            .expect_err("non-tty review must fail with hint");
         assert!(err.to_string().contains("--auto"));
         assert!(err.to_string().contains("--dry-run"));
         assert!(plan_path.is_file(), "plan saved before non-tty abort");
@@ -760,9 +774,11 @@ mod tests {
         let mut stderr = Vec::new();
         let mut editor = MockEditor { new_title: None };
         let store = InMemoryApiKeyStore::empty();
+        let oauth_store = InMemoryGoogleOAuthStore::empty();
         let mut prompt = MockPrompt {
             secret: String::new(),
         };
+        let mut browser = NoopBrowserOpener;
         let mut cli_io = CliIo {
             reader: &mut reader,
             stdout: &mut stdout,
@@ -771,7 +787,9 @@ mod tests {
             stdout_is_tty: false,
             editor: &mut editor,
             api_key_store: &store,
+            google_oauth_store: &oauth_store,
             secret_prompt: &mut prompt,
+            browser_opener: &mut browser,
         };
         run_cli_with_io(&cli, Some(&mock), UserConfigSource::Disabled, &mut cli_io)
             .await
@@ -799,7 +817,9 @@ mod tests {
             stdout_is_tty: false,
             editor: &mut editor,
             api_key_store: &store,
+            google_oauth_store: &oauth_store,
             secret_prompt: &mut prompt,
+            browser_opener: &mut browser,
         };
         run_cli_with_io(
             &cancel_cli,
@@ -823,9 +843,11 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let store = InMemoryApiKeyStore::empty();
+        let oauth_store = InMemoryGoogleOAuthStore::empty();
         let mut prompt = MockPrompt {
             secret: String::new(),
         };
+        let mut browser = NoopBrowserOpener;
         let mut cli_io = CliIo {
             reader: &mut reader,
             stdout: &mut stdout,
@@ -834,7 +856,9 @@ mod tests {
             stdout_is_tty: false,
             editor,
             api_key_store: &store,
+            google_oauth_store: &oauth_store,
             secret_prompt: &mut prompt,
+            browser_opener: &mut browser,
         };
         run_cli_with_io(cli, analyzer, UserConfigSource::Disabled, &mut cli_io).await?;
         Ok((
@@ -926,9 +950,11 @@ mod tests {
         let mut stderr = Vec::new();
         let mut editor = MockEditor { new_title: None };
         let store = InMemoryApiKeyStore::empty();
+        let oauth_store = InMemoryGoogleOAuthStore::empty();
         let mut prompt = MockPrompt {
             secret: String::new(),
         };
+        let mut browser = NoopBrowserOpener;
         let mut cli_io = CliIo {
             reader: &mut reader,
             stdout: &mut stdout,
@@ -937,7 +963,9 @@ mod tests {
             stdout_is_tty: false,
             editor: &mut editor,
             api_key_store: &store,
+            google_oauth_store: &oauth_store,
             secret_prompt: &mut prompt,
+            browser_opener: &mut browser,
         };
         let err = run_cli_with_io(&cli, Some(&mock), UserConfigSource::Disabled, &mut cli_io)
             .await
@@ -980,9 +1008,11 @@ mod tests {
         let mut stderr = Vec::new();
         let mut editor = MockEditor { new_title: None };
         let store = InMemoryApiKeyStore::empty();
+        let oauth_store = InMemoryGoogleOAuthStore::empty();
         let mut prompt = MockPrompt {
             secret: String::new(),
         };
+        let mut browser = NoopBrowserOpener;
         let mut cli_io = CliIo {
             reader: &mut reader,
             stdout: &mut stdout,
@@ -991,7 +1021,9 @@ mod tests {
             stdout_is_tty: false,
             editor: &mut editor,
             api_key_store: &store,
+            google_oauth_store: &oauth_store,
             secret_prompt: &mut prompt,
+            browser_opener: &mut browser,
         };
         run_cli_with_io(&cli, Some(&mock), UserConfigSource::Disabled, &mut cli_io)
             .await
@@ -1009,10 +1041,12 @@ mod tests {
     #[tokio::test]
     async fn api_key_subcommand_routes_and_gemini_init_uses_keyring_fallback() {
         let store = InMemoryApiKeyStore::empty();
+        let oauth_store = InMemoryGoogleOAuthStore::empty();
         let mut editor = MockEditor { new_title: None };
         let mut prompt = MockPrompt {
             secret: "gm-routed-secret".to_owned(),
         };
+        let mut browser = NoopBrowserOpener;
         let mut reader = Cursor::new(b"");
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -1025,7 +1059,9 @@ mod tests {
             stdout_is_tty: false,
             editor: &mut editor,
             api_key_store: &store,
+            google_oauth_store: &oauth_store,
             secret_prompt: &mut prompt,
+            browser_opener: &mut browser,
         };
         run_cli_with_io(&set_cli, None, UserConfigSource::Disabled, &mut cli_io)
             .await

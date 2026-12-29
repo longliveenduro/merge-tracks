@@ -1400,12 +1400,14 @@ dependencies = [
  "anyhow",
  "clap",
  "merge-tracks-core",
+ "reqwest",
  "rpassword",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]
@@ -1413,11 +1415,14 @@ name = "merge-tracks-core"
 version = "0.2.1"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
+ "getrandom 0.3.4",
  "oo7",
  "reqwest",
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",

@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 use merge_tracks_core::{
     AnalysisOutcome, AnalyzeRequest, ApiKey, ApiKeyStore, Config, ExportResult, GeminiAnalyzer,
-    GeminiConfig, KeyringAvailability, KeyringError, LlmAnalyzer, MergePlan, PipelineEvent,
-    PreviewClip, PreviewOptions, PreviewTarget, RunExportRequest, SystemKeyring,
-    analyze_with_config, export_validated_plan, probe_keyring_availability, render_preview_clip,
+    GeminiConfig, GoogleDocAuth, GoogleOAuthStore, KeyringAvailability, KeyringError, LlmAnalyzer,
+    MergePlan, PipelineEvent, PreviewClip, PreviewOptions, PreviewTarget, RunExportRequest,
+    SystemKeyring, analyze_with_config_with_oauth, export_validated_plan,
+    probe_keyring_availability, render_preview_clip,
 };
 use relm4::{ComponentSender, Worker};
 use tokio::runtime::{Builder, Runtime};
@@ -177,6 +178,7 @@ pub struct WorkerEngine {
     active_preview_task: Option<ActiveTask>,
     analyzer_override: Option<Arc<dyn LlmAnalyzer>>,
     api_key_store: Arc<dyn ApiKeyStore>,
+    google_oauth_store: Arc<dyn GoogleOAuthStore>,
 }
 
 impl fmt::Debug for WorkerEngine {
@@ -186,6 +188,7 @@ impl fmt::Debug for WorkerEngine {
             .field("has_active_preview", &self.active_preview_task.is_some())
             .field("has_analyzer_override", &self.analyzer_override.is_some())
             .field("api_key_store", &self.api_key_store)
+            .field("google_oauth_store", &self.google_oauth_store)
             .finish()
     }
 }
@@ -201,6 +204,19 @@ impl WorkerEngine {
         analyzer_override: Option<Arc<dyn LlmAnalyzer>>,
         api_key_store: Arc<dyn ApiKeyStore>,
     ) -> Self {
+        Self::with_stores(
+            analyzer_override,
+            api_key_store,
+            Arc::new(SystemKeyring::new()),
+        )
+    }
+
+    /// Erstellt eine Engine mit expliziten Stores für API-Key und Google-OAuth2-Tokens.
+    pub fn with_stores(
+        analyzer_override: Option<Arc<dyn LlmAnalyzer>>,
+        api_key_store: Arc<dyn ApiKeyStore>,
+        google_oauth_store: Arc<dyn GoogleOAuthStore>,
+    ) -> Self {
         let runtime = build_tokio_runtime();
         Self {
             runtime,
@@ -208,6 +224,7 @@ impl WorkerEngine {
             active_preview_task: None,
             analyzer_override,
             api_key_store,
+            google_oauth_store,
         }
     }
 
@@ -247,9 +264,17 @@ impl WorkerEngine {
         let job_id = job.job_id;
         let analyzer_override = self.analyzer_override.clone();
         let api_key_store = Arc::clone(&self.api_key_store);
+        let google_oauth_store = Arc::clone(&self.google_oauth_store);
         info!(job_id, model = %job.config.llm.model, "Starte Analyse-Task");
         let handle = self.runtime.spawn(async move {
-            run_analysis_task(job, analyzer_override, api_key_store, emit).await;
+            run_analysis_task(
+                job,
+                analyzer_override,
+                api_key_store,
+                google_oauth_store,
+                emit,
+            )
+            .await;
         });
         self.active_task = Some(ActiveTask { job_id, handle });
     }
@@ -402,6 +427,7 @@ async fn run_analysis_task<F>(
     job: AnalysisJob,
     analyzer_override: Option<Arc<dyn LlmAnalyzer>>,
     api_key_store: Arc<dyn ApiKeyStore>,
+    google_oauth_store: Arc<dyn GoogleOAuthStore>,
     emit: Arc<F>,
 ) where
     F: Fn(WorkerOutput) + Send + Sync + 'static,
@@ -431,9 +457,16 @@ async fn run_analysis_task<F>(
     };
 
     let emit_events = Arc::clone(&emit);
-    let result = analyze_with_config(job.config, &job.request, analyzer.as_ref(), move |event| {
-        emit_events(WorkerOutput::PipelineEvent { job_id, event });
-    })
+    let google_oauth = GoogleDocAuth::new(google_oauth_store.as_ref());
+    let result = analyze_with_config_with_oauth(
+        job.config,
+        &job.request,
+        analyzer.as_ref(),
+        Some(&google_oauth),
+        move |event| {
+            emit_events(WorkerOutput::PipelineEvent { job_id, event });
+        },
+    )
     .await;
 
     match result {
