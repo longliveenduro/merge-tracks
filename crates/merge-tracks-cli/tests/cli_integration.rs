@@ -196,6 +196,29 @@ fn help_lists_all_required_flags() {
 }
 
 #[test]
+fn version_flag_prints_app_name_and_workspace_version() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let expected = format!("merge-tracks {}\n", merge_tracks_core::VERSION);
+    for flag in ["--version", "-V"] {
+        let output = cli_cmd(tmp.path(), tmp.path())
+            .arg(flag)
+            .output()
+            .expect("run version flag");
+        assert!(
+            output.status.success(),
+            "flag {flag} failed: stderr={}",
+            stderr_str(&output)
+        );
+        assert_eq!(stdout_str(&output), expected);
+        assert!(
+            output.stderr.is_empty(),
+            "unexpected stderr for {flag}: {}",
+            stderr_str(&output)
+        );
+    }
+}
+
+#[test]
 fn from_plan_dry_run_and_export_and_overwrite_protection() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");

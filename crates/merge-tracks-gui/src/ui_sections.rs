@@ -89,6 +89,14 @@ pub const APP_CSS: &str = r#"
     border-radius: 8px;
     background-color: alpha(@card_bg_color, 0.7);
 }
+.version-footer {
+    border-top: 1px solid alpha(@window_fg_color, 0.08);
+    padding: 2px 10px;
+}
+.version-footer-button {
+    min-height: 24px;
+    padding: 2px 8px;
+}
 "#;
 
 /// Gebündelte Widget-Handles für alle vier Hauptsektionen.

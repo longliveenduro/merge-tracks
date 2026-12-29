@@ -1,5 +1,6 @@
 //! Native Ubuntu-26.04-Wayland-GUI für `merge-tracks` (GTK4 + Libadwaita + Relm4).
 
+mod about;
 mod app;
 mod audio_preview;
 mod dialogs;
@@ -12,6 +13,7 @@ mod ui_sections;
 mod worker;
 
 use relm4::RelmApp;
+use relm4::gtk::{glib, prelude::ApplicationExt};
 use tracing_subscriber::EnvFilter;
 
 /// Eindeutige Application-ID für Wayland/GNOME-Desktop-Integration.
@@ -27,8 +29,22 @@ fn init_tracing() {
 }
 
 fn main() {
+    if let about::GuiStartupAction::PrintVersion(line) =
+        about::parse_startup_action(std::env::args().skip(1))
+    {
+        println!("{line}");
+        return;
+    }
     init_tracing();
     relm4::gtk::glib::set_application_name("merge-tracks");
     let app = RelmApp::new(APP_ID);
+    relm4::main_application().add_main_option(
+        "version",
+        glib::Char::from(b'V'),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        "Versionsnummer anzeigen und beenden",
+        None,
+    );
     app.run::<app::App>(());
 }
