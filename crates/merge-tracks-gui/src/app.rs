@@ -17,6 +17,7 @@ use relm4::{
     Component, ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent, WorkerController,
 };
 
+use crate::about;
 use crate::audio_preview::AudioPreviewPlayer;
 use crate::dialogs;
 use crate::input_memory::InputMemory;
@@ -50,6 +51,8 @@ pub enum DialogMsg {
     LoadPlan,
     /// Öffnet die Cover-Auswahl für den aktiven Review-Plan.
     ReviewCover,
+    /// Öffnet den „Über merge-tracks“-Dialog (Version, Lizenz, Links, Debug-Infos).
+    About,
 }
 
 /// Nachrichten für Quell- und Zielpfade.
@@ -306,6 +309,7 @@ impl SimpleComponent for App {
                             set_sensitive: !model.is_busy(),
                             connect_clicked => AppMsg::Dialog(DialogMsg::LoadPlan),
                         },
+                        pack_end: &primary_menu_button,
                         pack_end = &gtk::Button {
                             set_label: "Abbrechen",
                             add_css_class: "destructive-action",
@@ -352,7 +356,9 @@ impl SimpleComponent for App {
                         adw::ViewStack {
                             set_vexpand: true,
                         }
-                    }
+                    },
+
+                    add_bottom_bar: &version_footer,
                 }
             }
         }
@@ -394,6 +400,8 @@ impl SimpleComponent for App {
         });
         model.prompt_error = validate_prompt_live(&model.settings.prompt_template).err();
 
+        let primary_menu_button = about::build_primary_menu_button();
+        let version_footer = about::build_version_footer(&sender);
         let widgets = view_output!();
         model.toast_overlay = widgets.toast_overlay.clone();
         model.view_stack = widgets.view_stack.clone();
@@ -402,6 +410,7 @@ impl SimpleComponent for App {
         model.banner_progress = widgets.banner_progress.clone();
         model.review_page = configure_view_stack(&widgets, &model.sections, &model.review_widgets);
         attach_drop_target(&root, &sender);
+        about::register_window_actions(&root, sender.clone());
         notifications::register_desktop_integration(
             &relm4::main_application(),
             &root,
@@ -510,6 +519,7 @@ impl App {
             .map(|r| r.default_output_dir.as_path())
             .or(self.settings.audio_dir.as_deref());
         match msg {
+            DialogMsg::About => about::show_about_dialog(&self.window),
             DialogMsg::Folder => {
                 dialogs::choose_audio_folder(
                     &self.window,
@@ -525,6 +535,17 @@ impl App {
                 let name = self.suggested_output_filename();
                 dialogs::choose_output_file(&self.window, initial_dir, &name, sender);
             }
+            other => self.handle_plan_or_review_dialog(other, initial_dir, sender),
+        }
+    }
+
+    fn handle_plan_or_review_dialog(
+        &self,
+        msg: DialogMsg,
+        initial_dir: Option<&std::path::Path>,
+        sender: ComponentSender<Self>,
+    ) {
+        match msg {
             DialogMsg::SavePlan => {
                 let name = self.review_state.as_ref().map_or_else(
                     || "merge-plan.json".to_owned(),
@@ -538,6 +559,7 @@ impl App {
             DialogMsg::ReviewCover => {
                 dialogs::choose_review_cover_file(&self.window, initial_dir, sender);
             }
+            _ => {}
         }
     }
 
