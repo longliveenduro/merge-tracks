@@ -234,6 +234,8 @@ pub enum GoogleOAuthMsg {
     UnlockAndLoadStatus,
     /// Startet Re-Login (bei gespeicherten/Env-Credentials) oder öffnet die JSON-Auswahl.
     StartPrimaryLogin,
+    /// Aktualisiert den für den nächsten Login gewählten OAuth2-Scope.
+    SelectScope(merge_tracks_core::GoogleOAuthScope),
     /// Vom Nutzer gewählte `client_secret_*.json`-Datei.
     CredentialsFileSelected(PathBuf),
     /// Bricht einen laufenden Loopback-Login sofort ab.
@@ -976,6 +978,7 @@ impl App {
         sender: ComponentSender<Self>,
     ) {
         match msg {
+            GoogleOAuthMsg::SelectScope(scope) => self.google_oauth.select_scope(scope),
             GoogleOAuthMsg::OpenPendingUrlInBrowser => self.open_pending_oauth_url(sender),
             GoogleOAuthMsg::CopyPendingUrl => self.copy_pending_oauth_url(),
             GoogleOAuthMsg::BrowserLaunchFailed { request_id, detail } => {
@@ -1002,10 +1005,15 @@ impl App {
             return;
         }
         let request_id = self.google_oauth.begin_login();
+        let scope = self.google_oauth.selected_scope;
         self.last_error = None;
         self.worker
             .emit(WorkerInput::StartGoogleOAuthLogin(Box::new(
-                GoogleOAuthLoginJob { request_id, source },
+                GoogleOAuthLoginJob {
+                    request_id,
+                    source,
+                    scope,
+                },
             )));
     }
 
@@ -1572,7 +1580,9 @@ impl App {
             },
             &self.syncing,
         );
-        self.sections.google_oauth.sync(&self.google_oauth, busy);
+        self.sections
+            .google_oauth
+            .sync(&self.google_oauth, busy, &self.syncing);
         self.sections.config.sync(
             &ConfigViewState {
                 settings: &self.settings,

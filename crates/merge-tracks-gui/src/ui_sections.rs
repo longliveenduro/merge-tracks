@@ -127,7 +127,7 @@ impl GuiSections {
         Self {
             inputs: build_input_section(sender, syncing),
             llm: build_llm_section(sender, syncing),
-            google_oauth: GoogleOAuthSectionWidgets::build(sender),
+            google_oauth: GoogleOAuthSectionWidgets::build(sender, syncing),
             config: build_config_section(sender, syncing),
             execution: build_execution_section(sender),
         }
@@ -1116,6 +1116,20 @@ pub(crate) fn build_plain_action_row(title: &str, subtitle: Option<&str>) -> adw
     row
 }
 
+/// Erzeugt eine `adw::ComboRow` mit deaktiviertem Pango-Markup.
+///
+/// Setzt `title` und optional `subtitle` erst nach dem Bau mit `use_markup(false)`,
+/// damit Sonderzeichen wie `&`, `<` oder `>` beim Erzeugen keine `Gtk-WARNING`
+/// auslösen.
+pub(crate) fn build_plain_combo_row(title: &str, subtitle: Option<&str>) -> adw::ComboRow {
+    let row = adw::ComboRow::builder().use_markup(false).build();
+    row.set_title(title);
+    if let Some(subtitle) = subtitle {
+        row.set_subtitle(subtitle);
+    }
+    row
+}
+
 pub(crate) fn build_preferences_group(title: &str) -> adw::PreferencesGroup {
     adw::PreferencesGroup::builder()
         .title(escape_markup_text(title))
@@ -1130,6 +1144,7 @@ mod tests {
         const BUILDERS: &[&str] = &[
             "adw::ExpanderRow::builder()",
             "adw::ActionRow::builder()",
+            "adw::ComboRow::builder()",
             "adw::SwitchRow::builder()",
             "adw::SpinRow::builder()",
             "adw::EntryRow::builder()",

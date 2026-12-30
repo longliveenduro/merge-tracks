@@ -14,11 +14,12 @@ use merge_tracks_core::{
     AnalysisOutcome, AnalyzeRequest, ApiKey, ApiKeyStore, Config,
     DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS, DEFAULT_OAUTH_HTTP_TIMEOUT_SECS, ExportResult,
     GeminiAnalyzer, GeminiConfig, GoogleDocAuth, GoogleOAuthClientCredentials,
-    GoogleOAuthEndpoints, GoogleOAuthError, GoogleOAuthStore, GoogleOAuthTokenSummary,
-    KeyringAvailability, KeyringError, LlmAnalyzer, MergePlan, PipelineEvent, PreviewClip,
-    PreviewOptions, PreviewTarget, RunExportRequest, StoredGoogleOAuth, SystemKeyring,
-    analyze_with_config_with_oauth, complete_loopback_login, current_unix_secs,
-    export_validated_plan, probe_google_oauth_availability, probe_keyring_availability,
+    GoogleOAuthEndpoints, GoogleOAuthError, GoogleOAuthLoginOptions, GoogleOAuthScope,
+    GoogleOAuthStore, GoogleOAuthTokenSummary, KeyringAvailability, KeyringError, LlmAnalyzer,
+    MergePlan, PipelineEvent, PreviewClip, PreviewOptions, PreviewTarget, RunExportRequest,
+    StoredGoogleOAuth, SystemKeyring, analyze_with_config_with_oauth,
+    complete_loopback_login_with_options, current_unix_secs, export_validated_plan,
+    probe_google_oauth_availability, probe_keyring_availability,
     read_env_google_oauth_client_credentials, render_preview_clip, revoke_google_oauth_token,
 };
 use relm4::{ComponentSender, Worker};
@@ -84,6 +85,8 @@ pub struct GoogleOAuthLoginJob {
     pub request_id: u64,
     /// Credentials-Quelle (JSON-Datei oder gespeicherte/Env-Credentials).
     pub source: GoogleOAuthLoginSource,
+    /// Anzufordernder OAuth2-Scope (`drive.readonly` oder `documents.readonly`).
+    pub scope: GoogleOAuthScope,
 }
 
 /// Eingaben an den asynchronen Hintergrund-Worker.
@@ -853,12 +856,16 @@ async fn run_google_oauth_login_task<F>(
     };
 
     let emit_url = Arc::clone(&emit);
-    let result = complete_loopback_login(
+    let options = GoogleOAuthLoginOptions {
+        scope: job.scope,
+        endpoints: ctx.endpoints,
+        callback_timeout: ctx.callback_timeout,
+        http_timeout: ctx.http_timeout,
+    };
+    let result = complete_loopback_login_with_options(
         &creds,
-        &ctx.endpoints,
         ctx.store.as_ref(),
-        ctx.callback_timeout,
-        ctx.http_timeout,
+        &options,
         move |auth_url| {
             emit_url(WorkerOutput::GoogleOAuthAuthUrl {
                 request_id,
@@ -1524,6 +1531,7 @@ mod tests {
         engine: &mut WorkerEngine,
         request_id: u64,
         source: GoogleOAuthLoginSource,
+        scope: GoogleOAuthScope,
         code: &str,
     ) {
         let (emit, rx) = channel_emitter();
@@ -1531,6 +1539,7 @@ mod tests {
             WorkerInput::StartGoogleOAuthLogin(Box::new(GoogleOAuthLoginJob {
                 request_id,
                 source,
+                scope,
             })),
             emit,
         );
@@ -1543,6 +1552,13 @@ mod tests {
             panic!("GoogleOAuthAuthUrl erwartet, erhalten: {url_msg:?}");
         };
         assert_eq!(got_id, request_id);
+        let parsed = reqwest::Url::parse(url.as_str()).expect("auth url");
+        let got_scope = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "scope")
+            .expect("scope query param")
+            .1;
+        assert_eq!(got_scope, scope.as_scope_url());
         trigger_loopback_callback(url.as_str(), code);
         let logged_in = rx.recv_timeout(Duration::from_secs(5)).expect("logged in");
         assert!(matches!(
@@ -1570,8 +1586,7 @@ mod tests {
                     serde_json::json!({
                         "access_token": "ya29.gui-login",
                         "refresh_token": "1//gui-refresh",
-                        "expires_in": 3600,
-                        "scope": merge_tracks_core::GOOGLE_DRIVE_READONLY_SCOPE
+                        "expires_in": 3600
                     }),
                 ))
                 .mount(&server),
@@ -1581,6 +1596,7 @@ mod tests {
             token_url: format!("{}/token", server.uri()),
             revoke_url: format!("{}/revoke", server.uri()),
             drive_export_base_url: format!("{}/drive", server.uri()),
+            docs_api_base_url: format!("{}/docs", server.uri()),
         };
 
         let store = Arc::new(merge_tracks_core::InMemoryGoogleOAuthStore::empty());
@@ -1590,6 +1606,7 @@ mod tests {
             &mut engine,
             1,
             GoogleOAuthLoginSource::CredentialsFile(creds_path),
+            GoogleOAuthScope::DriveReadonly,
             "gui-code-1",
         );
         assert!(store.has_stored_cached());
@@ -1597,7 +1614,15 @@ mod tests {
             &mut engine,
             2,
             GoogleOAuthLoginSource::StoredOrEnv,
+            GoogleOAuthScope::DocumentsReadonly,
             "gui-code-2",
+        );
+        let stored_summary = store
+            .snapshot_summary(current_unix_secs())
+            .expect("summary stored");
+        assert_eq!(
+            stored_summary.scope,
+            merge_tracks_core::GOOGLE_DOCS_READONLY_SCOPE
         );
 
         let (emit, rx) = channel_emitter();
@@ -1605,6 +1630,7 @@ mod tests {
             WorkerInput::StartGoogleOAuthLogin(Box::new(GoogleOAuthLoginJob {
                 request_id: 3,
                 source: GoogleOAuthLoginSource::StoredOrEnv,
+                scope: GoogleOAuthScope::DriveReadonly,
             })),
             emit,
         );
@@ -1633,6 +1659,7 @@ mod tests {
             WorkerInput::StartGoogleOAuthLogin(Box::new(GoogleOAuthLoginJob {
                 request_id: 4,
                 source: GoogleOAuthLoginSource::CredentialsFile(web_json.clone()),
+                scope: GoogleOAuthScope::DriveReadonly,
             })),
             emit,
         );
@@ -1653,6 +1680,7 @@ mod tests {
             WorkerInput::StartGoogleOAuthLogin(Box::new(GoogleOAuthLoginJob {
                 request_id: 5,
                 source: GoogleOAuthLoginSource::CredentialsFile(web_json),
+                scope: GoogleOAuthScope::DriveReadonly,
             })),
             emit,
         );

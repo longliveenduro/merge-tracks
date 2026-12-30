@@ -8,6 +8,7 @@ pub mod audio;
 pub mod config;
 pub mod discovery;
 pub mod ffmpeg;
+pub mod google_docs_api;
 pub mod google_oauth;
 pub mod keyring;
 pub mod last_inputs;
@@ -40,15 +41,19 @@ pub use ffmpeg::{
     build_ffmpeg_command, build_filter_graph, export_merge_plan, export_merge_plan_with_progress,
     parse_progress_output, resolve_plan_output_path,
 };
+pub use google_docs_api::{GOOGLE_DOCS_API_JSON_SIZE_FACTOR, extract_text_from_google_docs_json};
 pub use google_oauth::{
     AuthorizationCallback, DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS, DEFAULT_OAUTH_HTTP_TIMEOUT_SECS,
-    DEFAULT_TOKEN_EXPIRY_LEEWAY_SECS, GOOGLE_DRIVE_EXPORT_BASE_URL, GOOGLE_DRIVE_READONLY_SCOPE,
-    GOOGLE_OAUTH_AUTH_URL, GOOGLE_OAUTH_CLIENT_ID_ENV, GOOGLE_OAUTH_CLIENT_SECRET_ENV,
-    GOOGLE_OAUTH_REVOKE_URL, GOOGLE_OAUTH_STORAGE_SCHEMA_VERSION, GOOGLE_OAUTH_TOKEN_URL,
-    GoogleOAuthClientCredentials, GoogleOAuthEndpoints, GoogleOAuthError, GoogleOAuthStore,
-    GoogleOAuthTokenSummary, InMemoryGoogleOAuthStore, LoopbackAuthorizationSession, PkcePair,
-    StoredGoogleOAuth, build_drive_export_url, complete_loopback_login, current_unix_secs,
-    exchange_authorization_code, generate_oauth_state, probe_google_oauth_availability,
+    DEFAULT_TOKEN_EXPIRY_LEEWAY_SECS, GOOGLE_DOCS_API_BASE_URL, GOOGLE_DOCS_READONLY_SCOPE,
+    GOOGLE_DRIVE_EXPORT_BASE_URL, GOOGLE_DRIVE_READONLY_SCOPE, GOOGLE_OAUTH_AUTH_URL,
+    GOOGLE_OAUTH_CLIENT_ID_ENV, GOOGLE_OAUTH_CLIENT_SECRET_ENV, GOOGLE_OAUTH_REVOKE_URL,
+    GOOGLE_OAUTH_STORAGE_SCHEMA_VERSION, GOOGLE_OAUTH_TOKEN_URL, GoogleOAuthClientCredentials,
+    GoogleOAuthEndpoints, GoogleOAuthError, GoogleOAuthLoginOptions, GoogleOAuthScope,
+    GoogleOAuthStore, GoogleOAuthTokenSummary, InMemoryGoogleOAuthStore,
+    LoopbackAuthorizationSession, PkcePair, StoredGoogleOAuth, build_docs_api_url,
+    build_drive_export_url, complete_loopback_login, complete_loopback_login_with_options,
+    current_unix_secs, exchange_authorization_code, exchange_authorization_code_with_scope,
+    generate_oauth_state, probe_google_oauth_availability,
     read_env_google_oauth_client_credentials, refresh_access_token, resolve_valid_access_token,
     revoke_google_oauth_token,
 };

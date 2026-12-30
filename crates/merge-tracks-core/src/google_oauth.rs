@@ -1,5 +1,6 @@
 //! OAuth2-Loopback-Flow (PKCE S256) für den Lesezugriff auf private Google Docs
-//! über die Google Drive Export-API (`files.export?mimeType=text/plain`).
+//! über die Google Drive Export-API (`files.export?mimeType=text/plain`) oder
+//! optional datensparsamer über die Google Docs API v1 (`documents.get`).
 //!
 //! Sämtliche Client-Secrets, Access-Tokens, Refresh-Tokens, PKCE-Verifier und
 //! Autorisierungscodes werden niemals in `Debug`-Ausgaben, Logs oder Fehlern
@@ -9,6 +10,7 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -43,8 +45,119 @@ pub const GOOGLE_OAUTH_REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke"
 /// Basis-URL der Google Drive API v3 für `files.export`.
 pub const GOOGLE_DRIVE_EXPORT_BASE_URL: &str = "https://www.googleapis.com/drive/v3/files";
 
-/// Nur lesender OAuth2-Scope für den Export privater Google Docs als Klartext.
+/// Basis-URL der Google Docs API v1 für `documents.get`.
+pub const GOOGLE_DOCS_API_BASE_URL: &str = "https://docs.googleapis.com/v1/documents";
+
+/// Nur lesender OAuth2-Scope für den Export privater Google Docs als Klartext (bis 10 MB).
 pub const GOOGLE_DRIVE_READONLY_SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
+
+/// Datensparsamer, nur lesender OAuth2-Scope für die Google Docs API v1 (auch > 10 MB).
+pub const GOOGLE_DOCS_READONLY_SCOPE: &str = "https://www.googleapis.com/auth/documents.readonly";
+
+const GOOGLE_DRIVE_FULL_SCOPE: &str = "https://www.googleapis.com/auth/drive";
+const GOOGLE_DOCS_FULL_SCOPE: &str = "https://www.googleapis.com/auth/documents";
+
+/// Auswählbarer OAuth2-Lesezugriffs-Scope für private Google Docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GoogleOAuthScope {
+    /// Standard: Google Drive Export-API (`drive.readonly`, exakter Klartext-Export bis 10 MB).
+    #[default]
+    DriveReadonly,
+    /// Datensparsam: Google Docs API v1 (`documents.readonly`, Multi-Tab & Dokumente > 10 MB).
+    DocumentsReadonly,
+}
+
+impl GoogleOAuthScope {
+    /// Liefert die vollständige Google-OAuth2-Scope-URL.
+    #[must_use]
+    pub const fn as_scope_url(self) -> &'static str {
+        match self {
+            Self::DriveReadonly => GOOGLE_DRIVE_READONLY_SCOPE,
+            Self::DocumentsReadonly => GOOGLE_DOCS_READONLY_SCOPE,
+        }
+    }
+
+    /// Liefert den kurzen, nutzerfreundlichen Scope-Namen.
+    #[must_use]
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::DriveReadonly => "drive.readonly",
+            Self::DocumentsReadonly => "documents.readonly",
+        }
+    }
+
+    /// Parst einen CLI-/Konfigurationswert (`drive.readonly`, `drive`, `documents.readonly`, `documents` oder volle URL).
+    pub fn parse_cli_value(raw: &str) -> Result<Self, GoogleOAuthError> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "drive.readonly" | "drive" | GOOGLE_DRIVE_READONLY_SCOPE => Ok(Self::DriveReadonly),
+            "documents.readonly" | "documents" | GOOGLE_DOCS_READONLY_SCOPE => {
+                Ok(Self::DocumentsReadonly)
+            }
+            _ => Err(GoogleOAuthError::InvalidCredentials {
+                reason: format!(
+                    "Unbekannter Google-OAuth2-Scope '{raw}' (erlaubt: drive.readonly, documents.readonly)"
+                ),
+            }),
+        }
+    }
+
+    /// Erkennt den bevorzugten API-Scope aus einer ggf. leerzeichengetrennten Google-Scope-Liste.
+    ///
+    /// Enthält ein Token sowohl einen Docs- als auch einen Drive-Scope, wird
+    /// [`Self::DocumentsReadonly`] bevorzugt, damit auch Dokumente > 10 MB über die Docs API laufen.
+    #[must_use]
+    pub fn detect_from_granted_scopes(granted: &str) -> Option<Self> {
+        let mut tokens = granted.split_ascii_whitespace();
+        if tokens
+            .clone()
+            .any(|t| matches!(t, GOOGLE_DOCS_READONLY_SCOPE | GOOGLE_DOCS_FULL_SCOPE))
+        {
+            return Some(Self::DocumentsReadonly);
+        }
+        tokens
+            .any(|t| matches!(t, GOOGLE_DRIVE_READONLY_SCOPE | GOOGLE_DRIVE_FULL_SCOPE))
+            .then_some(Self::DriveReadonly)
+    }
+}
+
+impl fmt::Display for GoogleOAuthScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.short_name())
+    }
+}
+
+impl FromStr for GoogleOAuthScope {
+    type Err = GoogleOAuthError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_cli_value(s)
+    }
+}
+
+/// Konfigurierte Optionen für einen interaktiven OAuth2-Loopback-Login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoogleOAuthLoginOptions {
+    /// Anzufordernder Google-OAuth2-Scope.
+    pub scope: GoogleOAuthScope,
+    /// Konfigurierbare Endpunkt-URLs.
+    pub endpoints: GoogleOAuthEndpoints,
+    /// Maximale Wartezeit auf die Browser-Rückmeldung.
+    pub callback_timeout: Duration,
+    /// HTTP-Timeout für Token-Exchange-Aufrufe.
+    pub http_timeout: Duration,
+}
+
+impl Default for GoogleOAuthLoginOptions {
+    fn default() -> Self {
+        Self {
+            scope: GoogleOAuthScope::default(),
+            endpoints: GoogleOAuthEndpoints::default(),
+            callback_timeout: Duration::from_secs(DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS),
+            http_timeout: Duration::from_secs(DEFAULT_OAUTH_HTTP_TIMEOUT_SECS),
+        }
+    }
+}
 
 /// Umgebungsvariable für die Google-OAuth2-Client-ID.
 pub const GOOGLE_OAUTH_CLIENT_ID_ENV: &str = "MERGE_TRACKS_GOOGLE_CLIENT_ID";
@@ -71,7 +184,7 @@ const MAX_ERROR_BODY_CHARS: usize = 500;
 const DEFAULT_TOKEN_EXPIRES_IN_SECS: u64 = 3_600;
 const DEFAULT_OAUTH_USER_AGENT: &str = concat!("merge-tracks/", env!("CARGO_PKG_VERSION"));
 
-/// Konfigurierbare Endpunkt-URLs für Google OAuth2 und die Drive Export-API.
+/// Konfigurierbare Endpunkt-URLs für Google OAuth2, Drive Export-API und Docs API v1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoogleOAuthEndpoints {
     /// Autorisierungs-URL (Browser-Login).
@@ -82,6 +195,8 @@ pub struct GoogleOAuthEndpoints {
     pub revoke_url: String,
     /// Basis-URL für `GET {base}/{doc_id}/export?mimeType=text/plain`.
     pub drive_export_base_url: String,
+    /// Basis-URL für `GET {base}/{doc_id}?includeTabsContent=true&...`.
+    pub docs_api_base_url: String,
 }
 
 impl Default for GoogleOAuthEndpoints {
@@ -91,6 +206,7 @@ impl Default for GoogleOAuthEndpoints {
             token_url: GOOGLE_OAUTH_TOKEN_URL.to_owned(),
             revoke_url: GOOGLE_OAUTH_REVOKE_URL.to_owned(),
             drive_export_base_url: GOOGLE_DRIVE_EXPORT_BASE_URL.to_owned(),
+            docs_api_base_url: GOOGLE_DOCS_API_BASE_URL.to_owned(),
         }
     }
 }
@@ -428,6 +544,12 @@ impl StoredGoogleOAuth {
     #[must_use]
     pub(crate) fn refresh_token(&self) -> Option<&str> {
         self.refresh_token.as_deref()
+    }
+
+    /// Leitet den erkannten API-Scope aus den gespeicherten Scope-Werten ab.
+    #[must_use]
+    pub fn resolved_scope(&self) -> Option<GoogleOAuthScope> {
+        GoogleOAuthScope::detect_from_granted_scopes(&self.scope)
     }
 
     /// Erzeugt eine geheimnisfreie Statuszusammenfassung für CLI/GUI-Ausgaben.
@@ -817,10 +939,19 @@ impl fmt::Debug for LoopbackAuthorizationSession {
 }
 
 impl LoopbackAuthorizationSession {
-    /// Bindet einen freien Loopback-Port auf `127.0.0.1` und erzeugt die Google-Login-URL.
+    /// Bindet einen freien Loopback-Port auf `127.0.0.1` mit Standard-Scope (`drive.readonly`).
     pub async fn bind(
         credentials: &GoogleOAuthClientCredentials,
         endpoints: &GoogleOAuthEndpoints,
+    ) -> Result<Self, GoogleOAuthError> {
+        Self::bind_with_scope(credentials, endpoints, GoogleOAuthScope::default()).await
+    }
+
+    /// Bindet einen freien Loopback-Port auf `127.0.0.1` und erzeugt die Login-URL für `scope`.
+    pub async fn bind_with_scope(
+        credentials: &GoogleOAuthClientCredentials,
+        endpoints: &GoogleOAuthEndpoints,
+        scope: GoogleOAuthScope,
     ) -> Result<Self, GoogleOAuthError> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -832,13 +963,15 @@ impl LoopbackAuthorizationSession {
         let redirect_uri = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
         let pkce = PkcePair::generate()?;
         let state = generate_oauth_state()?;
-        let authorization_url = build_authorization_url(
-            &endpoints.auth_url,
+        let params = AuthUrlParams {
+            auth_base_url: &endpoints.auth_url,
             credentials,
-            &redirect_uri,
-            &pkce,
-            &state,
-        )?;
+            redirect_uri: &redirect_uri,
+            pkce: &pkce,
+            state: &state,
+            scope,
+        };
+        let authorization_url = build_authorization_url(&params)?;
         Ok(Self {
             listener,
             redirect_uri,
@@ -893,25 +1026,28 @@ impl LoopbackAuthorizationSession {
     }
 }
 
-fn build_authorization_url(
-    auth_base_url: &str,
-    credentials: &GoogleOAuthClientCredentials,
-    redirect_uri: &str,
-    pkce: &PkcePair,
-    state: &str,
-) -> Result<String, GoogleOAuthError> {
+struct AuthUrlParams<'a> {
+    auth_base_url: &'a str,
+    credentials: &'a GoogleOAuthClientCredentials,
+    redirect_uri: &'a str,
+    pkce: &'a PkcePair,
+    state: &'a str,
+    scope: GoogleOAuthScope,
+}
+
+fn build_authorization_url(params: &AuthUrlParams<'_>) -> Result<String, GoogleOAuthError> {
     let mut url =
-        Url::parse(auth_base_url).map_err(|err| GoogleOAuthError::InvalidCredentials {
-            reason: format!("Ungültige auth_url '{auth_base_url}': {err}"),
+        Url::parse(params.auth_base_url).map_err(|err| GoogleOAuthError::InvalidCredentials {
+            reason: format!("Ungültige auth_url '{}': {err}", params.auth_base_url),
         })?;
     url.query_pairs_mut()
-        .append_pair("client_id", credentials.client_id())
-        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("client_id", params.credentials.client_id())
+        .append_pair("redirect_uri", params.redirect_uri)
         .append_pair("response_type", "code")
-        .append_pair("scope", GOOGLE_DRIVE_READONLY_SCOPE)
-        .append_pair("code_challenge", pkce.code_challenge())
+        .append_pair("scope", params.scope.as_scope_url())
+        .append_pair("code_challenge", params.pkce.code_challenge())
         .append_pair("code_challenge_method", "S256")
-        .append_pair("state", state)
+        .append_pair("state", params.state)
         .append_pair("access_type", "offline")
         .append_pair("prompt", "consent");
     Ok(url.into())
@@ -1098,11 +1234,29 @@ fn encode_revoke_form(token: &str) -> String {
         .finish()
 }
 
-/// Tauscht einen Autorisierungscode (inkl. PKCE-Verifier) gegen Access-/Refresh-Tokens.
+/// Tauscht einen Autorisierungscode (inkl. PKCE-Verifier) mit Standard-Fallback-Scope (`drive.readonly`).
 pub async fn exchange_authorization_code(
     credentials: &GoogleOAuthClientCredentials,
     callback: &AuthorizationCallback,
     endpoints: &GoogleOAuthEndpoints,
+    timeout: Duration,
+) -> Result<StoredGoogleOAuth, GoogleOAuthError> {
+    exchange_authorization_code_with_scope(
+        credentials,
+        callback,
+        endpoints,
+        GoogleOAuthScope::default(),
+        timeout,
+    )
+    .await
+}
+
+/// Tauscht einen Autorisierungscode (inkl. PKCE-Verifier) und nutzt `scope` als Fallback-Scope.
+pub async fn exchange_authorization_code_with_scope(
+    credentials: &GoogleOAuthClientCredentials,
+    callback: &AuthorizationCallback,
+    endpoints: &GoogleOAuthEndpoints,
+    scope: GoogleOAuthScope,
     timeout: Duration,
 ) -> Result<StoredGoogleOAuth, GoogleOAuthError> {
     let body = encode_exchange_form(credentials, callback);
@@ -1119,7 +1273,7 @@ pub async fn exchange_authorization_code(
         &secrets,
     )
     .await?;
-    build_stored_oauth(credentials, parsed, None, GOOGLE_DRIVE_READONLY_SCOPE)
+    build_stored_oauth(credentials, parsed, None, scope.as_scope_url())
 }
 
 /// Erneuert das Access-Token mithilfe des gespeicherten Refresh-Tokens.
@@ -1194,7 +1348,7 @@ pub async fn revoke_google_oauth_token(
     ))
 }
 
-/// Führt den vollständigen Loopback-Login aus, speichert im Keyring und liefert die Statuszusammenfassung.
+/// Führt den vollständigen Loopback-Login mit Standard-Scope (`drive.readonly`) aus.
 pub async fn complete_loopback_login<F>(
     credentials: &GoogleOAuthClientCredentials,
     endpoints: &GoogleOAuthEndpoints,
@@ -1206,27 +1360,62 @@ pub async fn complete_loopback_login<F>(
 where
     F: FnOnce(&str),
 {
-    let session = LoopbackAuthorizationSession::bind(credentials, endpoints).await?;
+    let options = GoogleOAuthLoginOptions {
+        scope: GoogleOAuthScope::DriveReadonly,
+        endpoints: endpoints.clone(),
+        callback_timeout,
+        http_timeout,
+    };
+    complete_loopback_login_with_options(credentials, store, &options, on_auth_url).await
+}
+
+/// Führt den vollständigen Loopback-Login mit konfigurierbarem Scope und Timeouts aus.
+pub async fn complete_loopback_login_with_options<F>(
+    credentials: &GoogleOAuthClientCredentials,
+    store: &dyn GoogleOAuthStore,
+    options: &GoogleOAuthLoginOptions,
+    on_auth_url: F,
+) -> Result<GoogleOAuthTokenSummary, GoogleOAuthError>
+where
+    F: FnOnce(&str),
+{
+    let session = LoopbackAuthorizationSession::bind_with_scope(
+        credentials,
+        &options.endpoints,
+        options.scope,
+    )
+    .await?;
     on_auth_url(session.authorization_url());
-    let callback = session.wait_for_callback(callback_timeout).await?;
-    let stored =
-        exchange_authorization_code(credentials, &callback, endpoints, http_timeout).await?;
+    let callback = session.wait_for_callback(options.callback_timeout).await?;
+    let stored = exchange_authorization_code_with_scope(
+        credentials,
+        &callback,
+        &options.endpoints,
+        options.scope,
+        options.http_timeout,
+    )
+    .await?;
     stored.validate()?;
     store.save_google_oauth(&stored).await?;
     Ok(stored.status_summary(current_unix_secs()))
 }
 
-/// Erzeugt die Google-Drive-Export-URL (`.../files/{doc_id}/export?mimeType=text%2Fplain`).
-pub fn build_drive_export_url(base_url: &str, doc_id: &str) -> Result<Url, GoogleOAuthError> {
+fn validate_doc_id_for_api(doc_id: &str, api_label: &str) -> Result<(), GoogleOAuthError> {
     let valid_id = !doc_id.is_empty()
         && doc_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     if !valid_id {
         return Err(GoogleOAuthError::InvalidCredentials {
-            reason: "Ungültige Dokument-ID für den Google-Drive-Export".to_owned(),
+            reason: format!("Ungültige Dokument-ID für {api_label}"),
         });
     }
+    Ok(())
+}
+
+/// Erzeugt die Google-Drive-Export-URL (`.../files/{doc_id}/export?mimeType=text%2Fplain`).
+pub fn build_drive_export_url(base_url: &str, doc_id: &str) -> Result<Url, GoogleOAuthError> {
+    validate_doc_id_for_api(doc_id, "den Google-Drive-Export")?;
     let mut url = Url::parse(base_url.trim_end_matches('/')).map_err(|err| {
         GoogleOAuthError::InvalidCredentials {
             reason: format!("Ungültige drive_export_base_url '{base_url}': {err}"),
@@ -1240,6 +1429,26 @@ pub fn build_drive_export_url(base_url: &str, doc_id: &str) -> Result<Url, Googl
         .push(doc_id)
         .push("export");
     url.query_pairs_mut().append_pair("mimeType", "text/plain");
+    Ok(url)
+}
+
+/// Erzeugt die Google-Docs-API-v1-URL (`.../documents/{doc_id}?includeTabsContent=true&suggestionsViewMode=PREVIEW_WITHOUT_SUGGESTIONS`).
+pub fn build_docs_api_url(base_url: &str, doc_id: &str) -> Result<Url, GoogleOAuthError> {
+    validate_doc_id_for_api(doc_id, "die Google Docs API")?;
+    let mut url = Url::parse(base_url.trim_end_matches('/')).map_err(|err| {
+        GoogleOAuthError::InvalidCredentials {
+            reason: format!("Ungültige docs_api_base_url '{base_url}': {err}"),
+        }
+    })?;
+    url.path_segments_mut()
+        .map_err(|()| GoogleOAuthError::InvalidCredentials {
+            reason: format!("docs_api_base_url unterstützt keine Pfadsegmente: '{base_url}'"),
+        })?
+        .pop_if_empty()
+        .push(doc_id);
+    url.query_pairs_mut()
+        .append_pair("includeTabsContent", "true")
+        .append_pair("suggestionsViewMode", "PREVIEW_WITHOUT_SUGGESTIONS");
     Ok(url)
 }
 
@@ -1477,6 +1686,7 @@ mod tests {
             token_url: format!("{base_url}/token"),
             revoke_url: format!("{base_url}/revoke"),
             drive_export_base_url: format!("{base_url}/drive/v3/files"),
+            docs_api_base_url: format!("{base_url}/docs/v1/documents"),
         }
     }
 
@@ -1799,5 +2009,117 @@ mod tests {
             load_oauth_from_oo7(&keyring).await,
             Err(KeyringError::InvalidSecret { .. })
         ));
+    }
+
+    #[test]
+    fn oauth_scope_parsing_detection_and_docs_api_url_work() {
+        assert_eq!(
+            GoogleOAuthScope::parse_cli_value("drive.readonly").expect("drive"),
+            GoogleOAuthScope::DriveReadonly
+        );
+        assert_eq!(
+            GoogleOAuthScope::parse_cli_value("DRIVE").expect("DRIVE"),
+            GoogleOAuthScope::DriveReadonly
+        );
+        assert_eq!(
+            GoogleOAuthScope::parse_cli_value(GOOGLE_DRIVE_READONLY_SCOPE).expect("drive url"),
+            GoogleOAuthScope::DriveReadonly
+        );
+        assert_eq!(
+            GoogleOAuthScope::parse_cli_value("documents.readonly").expect("docs"),
+            GoogleOAuthScope::DocumentsReadonly
+        );
+        assert_eq!(
+            GoogleOAuthScope::parse_cli_value("Documents").expect("Docs"),
+            GoogleOAuthScope::DocumentsReadonly
+        );
+        assert_eq!(
+            GoogleOAuthScope::from_str(GOOGLE_DOCS_READONLY_SCOPE).expect("docs url"),
+            GoogleOAuthScope::DocumentsReadonly
+        );
+        assert!(GoogleOAuthScope::parse_cli_value("unknown").is_err());
+
+        assert_eq!(
+            GoogleOAuthScope::detect_from_granted_scopes(GOOGLE_DRIVE_READONLY_SCOPE),
+            Some(GoogleOAuthScope::DriveReadonly)
+        );
+        assert_eq!(
+            GoogleOAuthScope::detect_from_granted_scopes(GOOGLE_DOCS_READONLY_SCOPE),
+            Some(GoogleOAuthScope::DocumentsReadonly)
+        );
+        assert_eq!(
+            GoogleOAuthScope::detect_from_granted_scopes(&format!(
+                "{GOOGLE_DRIVE_READONLY_SCOPE} {GOOGLE_DOCS_READONLY_SCOPE}"
+            )),
+            Some(GoogleOAuthScope::DocumentsReadonly)
+        );
+        assert_eq!(
+            GoogleOAuthScope::detect_from_granted_scopes("openid email"),
+            None
+        );
+
+        let docs_url =
+            build_docs_api_url(GOOGLE_DOCS_API_BASE_URL, "doc_ID-123").expect("docs api url");
+        assert_eq!(
+            docs_url.as_str(),
+            "https://docs.googleapis.com/v1/documents/doc_ID-123?includeTabsContent=true&suggestionsViewMode=PREVIEW_WITHOUT_SUGGESTIONS"
+        );
+        assert!(build_docs_api_url(GOOGLE_DOCS_API_BASE_URL, "../evil").is_err());
+    }
+
+    #[tokio::test]
+    async fn bind_with_scope_and_complete_login_store_documents_readonly() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.docs-only",
+                "refresh_token": "1//docs-refresh",
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+
+        let creds = sample_credentials();
+        let options = GoogleOAuthLoginOptions {
+            scope: GoogleOAuthScope::DocumentsReadonly,
+            endpoints: mock_endpoints(&server.uri()),
+            callback_timeout: Duration::from_secs(5),
+            http_timeout: Duration::from_secs(5),
+        };
+        let store = InMemoryGoogleOAuthStore::empty();
+        let summary = complete_loopback_login_with_options(&creds, &store, &options, |auth_url| {
+            let parsed = Url::parse(auth_url).expect("auth url");
+            assert_eq!(
+                query_param(&parsed, "scope").as_deref(),
+                Some(GOOGLE_DOCS_READONLY_SCOPE)
+            );
+            let redirect = query_param(&parsed, "redirect_uri").expect("redirect_uri");
+            let state = query_param(&parsed, "state").expect("state");
+            let cb_url = format!("{redirect}?code=docs-code&state={state}");
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("rt");
+                rt.block_on(async move {
+                    let client = Client::builder().no_proxy().build().expect("client");
+                    let _ = client.get(cb_url).send().await;
+                });
+            });
+        })
+        .await
+        .expect("docs login ok");
+
+        assert_eq!(summary.scope, GOOGLE_DOCS_READONLY_SCOPE);
+        let stored = store
+            .load_google_oauth()
+            .await
+            .expect("load")
+            .expect("present");
+        assert_eq!(
+            stored.resolved_scope(),
+            Some(GoogleOAuthScope::DocumentsReadonly)
+        );
     }
 }
