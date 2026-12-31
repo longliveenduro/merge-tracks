@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use clap::{ArgAction, Parser, Subcommand};
-use merge_tracks_core::{APP_NAME, DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS, VERSION};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use merge_tracks_core::{APP_NAME, DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS, GoogleOAuthScope, VERSION};
 
 /// Befehlszeilenargumente für `merge-tracks`.
 #[derive(Debug, Parser)]
@@ -113,6 +113,26 @@ pub enum CliCommand {
     },
 }
 
+/// Auswählbarer OAuth2-Scope für `merge-tracks google-auth login --scope`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GoogleAuthScopeArg {
+    /// Standard: Google Drive Export-API (exakter Klartext-Export bis 10 MB).
+    #[value(name = "drive.readonly", alias = "drive")]
+    DriveReadonly,
+    /// Datensparsam: Google Docs API v1 (Multi-Tab & Dokumente > 10 MB).
+    #[value(name = "documents.readonly", alias = "documents")]
+    DocumentsReadonly,
+}
+
+impl From<GoogleAuthScopeArg> for GoogleOAuthScope {
+    fn from(value: GoogleAuthScopeArg) -> Self {
+        match value {
+            GoogleAuthScopeArg::DriveReadonly => Self::DriveReadonly,
+            GoogleAuthScopeArg::DocumentsReadonly => Self::DocumentsReadonly,
+        }
+    }
+}
+
 /// Aktionen für `merge-tracks google-auth`.
 #[derive(Debug, Subcommand)]
 pub enum GoogleAuthCommand {
@@ -131,6 +151,9 @@ pub enum GoogleAuthCommand {
         /// Liest das optionale OAuth2-Client-Secret als eine Zeile von `stdin`.
         #[arg(long, conflicts_with = "credentials")]
         client_secret_stdin: bool,
+        /// Zu verwendender OAuth2-Scope (`drive.readonly` [Standard] oder `documents.readonly` für Docs API & Docs > 10 MB).
+        #[arg(long, value_enum, value_name = "SCOPE")]
+        scope: Option<GoogleAuthScopeArg>,
         /// Öffnet den Browser nicht automatisch, sondern gibt die Login-URL nur aus.
         #[arg(long)]
         no_browser: bool,
@@ -336,6 +359,7 @@ mod tests {
                     credentials: Some(_),
                     client_id: None,
                     client_secret_stdin: false,
+                    scope: None,
                     no_browser: true,
                     timeout: 60,
                 }
@@ -389,6 +413,51 @@ mod tests {
                 "a.json",
                 "--client-id",
                 "id",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_google_auth_login_scope_and_rejects_invalid() {
+        let login_docs_scope = Cli::try_parse_from([
+            "merge-tracks",
+            "google-auth",
+            "login",
+            "--scope",
+            "documents.readonly",
+        ])
+        .expect("login with documents.readonly scope");
+        assert!(matches!(
+            login_docs_scope.command,
+            Some(CliCommand::GoogleAuth {
+                action: GoogleAuthCommand::Login {
+                    scope: Some(GoogleAuthScopeArg::DocumentsReadonly),
+                    ..
+                }
+            })
+        ));
+
+        let login_drive_alias =
+            Cli::try_parse_from(["merge-tracks", "google-auth", "login", "--scope", "drive"])
+                .expect("login with drive alias");
+        assert!(matches!(
+            login_drive_alias.command,
+            Some(CliCommand::GoogleAuth {
+                action: GoogleAuthCommand::Login {
+                    scope: Some(GoogleAuthScopeArg::DriveReadonly),
+                    ..
+                }
+            })
+        ));
+
+        assert!(
+            Cli::try_parse_from([
+                "merge-tracks",
+                "google-auth",
+                "login",
+                "--scope",
+                "invalid-scope",
             ])
             .is_err()
         );

@@ -86,7 +86,7 @@ flowchart TD
 | **T11** | M5 | Native Wayland-GUI-Grundgerüst (GTK4/Libadwaita/Relm4) | T9 | T10 | Natives Wayland-Hauptfenster mit Drag & Drop, `xdg-desktop-portal`-Dateidialogen, URL-/Prompt-/Einstellungs-Eingabe, asynchroner Worker-Anbindung an `merge-tracks-core` & Live-Fortschritt |
 | **T12** | M5 | GUI-Review-Editor für Pausen, ID3-Tags & Audio-Vorschau | T11 | – | Interaktive Pausen-/Split-Liste mit Warnungs-Badges, Feinjustierung der Timestamps, ID3- & Dateinamen-Editor, kurze Audio-Ausschnitt-Vorschau (±3 s um Schnittpunkte) |
 | **T13** | M5 | Ubuntu-26.04-Desktop-Integration, GNOME-Keyring & Packaging | T11 | T12 | Sichere API-Key-Speicherung via `libsecret`/GNOME Keyring, `.desktop`-Datei & Icon, AppStream-Metadaten, `.deb`- bzw. Installations-Dokumentation für Ubuntu 26.04 Wayland |
-| **T14** | M5 | Erweiterbarkeit: OAuth2 für private Google Docs & weitere Backends | T7, T8 | T9 | Aufgeteilt in **T14a (`#16`)**: OAuth2-Loopback-Flow (`PKCE S256`) für private Google Docs via Drive Export-API (`drive.readonly`) + System-Keyring (`oo7`) sowie **T14b (`#62`)**: alternative `LlmAnalyzer`-Backends (z. B. lokales Whisper-Alignment + Text-LLM / OpenAI / Anthropic / Ollama) |
+| **T14** | M5 | Erweiterbarkeit: OAuth2 für private Google Docs & weitere Backends | T7, T8 | T9 | Aufgeteilt in **T14a (`#16`, `#64`, `#65`)**: OAuth2-Loopback-Flow (`PKCE S256`) für private Google Docs via Drive Export-API (`drive.readonly`) oder Google Docs API v1 (`documents.readonly`, > 10 MB & Multi-Tab) + System-Keyring (`oo7`) & Wayland-GUI-Verwaltung sowie **T14b (`#62`)**: alternative `LlmAnalyzer`-Backends (z. B. lokales Whisper-Alignment + Text-LLM / OpenAI / Anthropic / Ollama) |
 
 ---
 

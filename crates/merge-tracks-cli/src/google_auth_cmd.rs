@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use merge_tracks_core::{
-    DEFAULT_OAUTH_HTTP_TIMEOUT_SECS, GOOGLE_DRIVE_READONLY_SCOPE, GOOGLE_OAUTH_CLIENT_ID_ENV,
-    GOOGLE_OAUTH_CLIENT_SECRET_ENV, GoogleOAuthClientCredentials, GoogleOAuthEndpoints,
-    GoogleOAuthStore, GoogleOAuthTokenSummary, KeyringAvailability, complete_loopback_login,
-    current_unix_secs, probe_google_oauth_availability, revoke_google_oauth_token,
+    DEFAULT_OAUTH_HTTP_TIMEOUT_SECS, GOOGLE_OAUTH_CLIENT_ID_ENV, GOOGLE_OAUTH_CLIENT_SECRET_ENV,
+    GoogleOAuthClientCredentials, GoogleOAuthEndpoints, GoogleOAuthLoginOptions, GoogleOAuthScope,
+    GoogleOAuthStore, GoogleOAuthTokenSummary, KeyringAvailability,
+    complete_loopback_login_with_options, current_unix_secs, probe_google_oauth_availability,
+    revoke_google_oauth_token,
 };
 
 use crate::args::GoogleAuthCommand;
@@ -75,6 +76,7 @@ struct LoginArgs<'a> {
     credentials: Option<&'a Path>,
     client_id: Option<&'a str>,
     client_secret_stdin: bool,
+    scope: Option<GoogleOAuthScope>,
     no_browser: bool,
     timeout_secs: u64,
 }
@@ -95,6 +97,7 @@ where
             credentials,
             client_id,
             client_secret_stdin,
+            scope,
             no_browser,
             timeout,
         } => {
@@ -102,6 +105,7 @@ where
                 credentials: credentials.as_deref(),
                 client_id: client_id.as_deref(),
                 client_secret_stdin: *client_secret_stdin,
+                scope: scope.map(Into::into),
                 no_browser: *no_browser,
                 timeout_secs: *timeout,
             };
@@ -124,28 +128,25 @@ where
     R: BufRead,
     W: Write,
 {
-    ensure_keyring_available_for_login(store).await?;
-    let creds = resolve_login_credentials(args, store, env_creds, io).await?;
-    let callback_timeout = Duration::from_secs(args.timeout_secs.max(1));
-    let http_timeout = Duration::from_secs(DEFAULT_OAUTH_HTTP_TIMEOUT_SECS);
+    let availability = ensure_keyring_available_for_login(store).await?;
+    let (creds, scope) = resolve_login_target(args, availability, store, env_creds, io).await?;
+    let options = GoogleOAuthLoginOptions {
+        scope,
+        endpoints: io.endpoints.clone(),
+        callback_timeout: Duration::from_secs(args.timeout_secs.max(1)),
+        http_timeout: Duration::from_secs(DEFAULT_OAUTH_HTTP_TIMEOUT_SECS),
+    };
     let mut url_notice: Option<String> = None;
 
-    let summary = complete_loopback_login(
-        &creds,
-        &io.endpoints,
-        store,
-        callback_timeout,
-        http_timeout,
-        |auth_url| {
-            present_auth_url(
-                auth_url,
-                args.no_browser,
-                io.browser_opener,
-                io.stdout,
-                &mut url_notice,
-            );
-        },
-    )
+    let summary = complete_loopback_login_with_options(&creds, store, &options, |auth_url| {
+        present_auth_url(
+            auth_url,
+            args.no_browser,
+            io.browser_opener,
+            io.stdout,
+            &mut url_notice,
+        );
+    })
     .await?;
 
     if let Some(note) = url_notice {
@@ -154,31 +155,73 @@ where
     write_login_success(&summary, io.stdout)
 }
 
-async fn ensure_keyring_available_for_login(store: &dyn GoogleOAuthStore) -> Result<()> {
-    if let KeyringAvailability::Unavailable(reason) = probe_google_oauth_availability(store).await {
+async fn ensure_keyring_available_for_login(
+    store: &dyn GoogleOAuthStore,
+) -> Result<KeyringAvailability> {
+    let availability = probe_google_oauth_availability(store).await;
+    if let KeyringAvailability::Unavailable(reason) = &availability {
         bail!(
             "System-Keyring ist nicht verfügbar ({reason}). \
              OAuth2-Tokens werden ausschließlich im System-Keyring gespeichert. \
              Bitte das Google Doc per Link freigeben oder eine lokale .txt-/.md-Datei verwenden."
         );
     }
-    Ok(())
+    Ok(availability)
 }
 
-async fn resolve_login_credentials<R, W>(
+async fn resolve_login_target<R, W>(
     args: &LoginArgs<'_>,
+    availability: KeyringAvailability,
     store: &dyn GoogleOAuthStore,
     env_creds: Option<&GoogleOAuthClientCredentials>,
     io: &mut GoogleAuthCommandIo<'_, R, W>,
-) -> Result<GoogleOAuthClientCredentials>
+) -> Result<(GoogleOAuthClientCredentials, GoogleOAuthScope)>
 where
     R: BufRead,
     W: Write,
 {
     if let Some(explicit) = resolve_explicit_credentials(args, env_creds, io)? {
-        return Ok(explicit);
+        let scope = resolve_scope_preserving_stored(args.scope, &availability, store).await;
+        return Ok((explicit, scope));
     }
-    resolve_fallback_credentials(store, env_creds).await
+    if let Some(from_env) = env_creds {
+        let scope = resolve_scope_preserving_stored(args.scope, &availability, store).await;
+        return Ok((from_env.clone(), scope));
+    }
+    resolve_stored_credentials_and_scope(args.scope, store).await
+}
+
+async fn resolve_scope_preserving_stored(
+    explicit_scope: Option<GoogleOAuthScope>,
+    availability: &KeyringAvailability,
+    store: &dyn GoogleOAuthStore,
+) -> GoogleOAuthScope {
+    if let Some(scope) = explicit_scope {
+        return scope;
+    }
+    if matches!(availability, KeyringAvailability::Stored)
+        && let Ok(Some(existing)) = store.load_google_oauth().await
+        && let Some(scope) = existing.resolved_scope()
+    {
+        return scope;
+    }
+    GoogleOAuthScope::DriveReadonly
+}
+
+async fn resolve_stored_credentials_and_scope(
+    explicit_scope: Option<GoogleOAuthScope>,
+    store: &dyn GoogleOAuthStore,
+) -> Result<(GoogleOAuthClientCredentials, GoogleOAuthScope)> {
+    let Some(existing) = store.load_google_oauth().await? else {
+        bail!(
+            "Keine Google-OAuth2-Client-Credentials gefunden. \
+             Bitte `--credentials <client_secret_*.json>`, `--client-id <ID>` oder {GOOGLE_OAUTH_CLIENT_ID_ENV} angeben (siehe docs/GOOGLE_OAUTH2.md)."
+        );
+    };
+    let scope = explicit_scope
+        .or_else(|| existing.resolved_scope())
+        .unwrap_or_default();
+    Ok((existing.client_credentials()?, scope))
 }
 
 fn resolve_explicit_credentials<R, W>(
@@ -200,22 +243,6 @@ where
     };
     let secret = read_optional_client_secret(args.client_secret_stdin, env_creds, io)?;
     Ok(Some(GoogleOAuthClientCredentials::new(client_id, secret)?))
-}
-
-async fn resolve_fallback_credentials(
-    store: &dyn GoogleOAuthStore,
-    env_creds: Option<&GoogleOAuthClientCredentials>,
-) -> Result<GoogleOAuthClientCredentials> {
-    if let Some(from_env) = env_creds {
-        return Ok(from_env.clone());
-    }
-    if let Some(existing) = store.load_google_oauth().await? {
-        return Ok(existing.client_credentials()?);
-    }
-    bail!(
-        "Keine Google-OAuth2-Client-Credentials gefunden. \
-         Bitte `--credentials <client_secret_*.json>`, `--client-id <ID>` oder {GOOGLE_OAUTH_CLIENT_ID_ENV} angeben (siehe docs/GOOGLE_OAUTH2.md)."
-    )
 }
 
 fn read_optional_client_secret<R, W>(
@@ -298,6 +325,15 @@ async fn handle_status<W: Write>(
     stdout: &mut W,
 ) -> Result<()> {
     let availability = probe_google_oauth_availability(store).await;
+    write_status_header(env_creds, &availability, stdout)?;
+    write_stored_status_if_available(store, &availability, stdout).await
+}
+
+fn write_status_header<W: Write>(
+    env_creds: Option<&GoogleOAuthClientCredentials>,
+    availability: &KeyringAvailability,
+    stdout: &mut W,
+) -> Result<()> {
     let env_label = env_creds.map_or_else(
         || "nicht gesetzt".to_owned(),
         |creds| format!("gesetzt ({})", creds.masked_client_id()),
@@ -306,15 +342,27 @@ async fn handle_status<W: Write>(
     writeln!(
         stdout,
         "Google-OAuth2 (System-Keyring): {}",
-        format_availability(&availability)
+        format_availability(availability)
     )?;
-    writeln!(stdout, "Benötigter Scope: {GOOGLE_DRIVE_READONLY_SCOPE}")?;
-    if matches!(availability, KeyringAvailability::Stored)
-        && let Some(stored) = store.load_google_oauth().await?
-    {
-        write_token_summary(&stored.status_summary(current_unix_secs()), stdout)?;
-    }
+    writeln!(
+        stdout,
+        "Unterstützte Scopes: drive.readonly (Standard, bis 10 MB), documents.readonly (Docs API, > 10 MB)"
+    )?;
     Ok(())
+}
+
+async fn write_stored_status_if_available<W: Write>(
+    store: &dyn GoogleOAuthStore,
+    availability: &KeyringAvailability,
+    stdout: &mut W,
+) -> Result<()> {
+    if !matches!(availability, KeyringAvailability::Stored) {
+        return Ok(());
+    }
+    let Some(stored) = store.load_google_oauth().await? else {
+        return Ok(());
+    };
+    write_token_summary(&stored.status_summary(current_unix_secs()), stdout)
 }
 
 fn write_token_summary<W: Write>(summary: &GoogleOAuthTokenSummary, stdout: &mut W) -> Result<()> {
@@ -328,15 +376,30 @@ fn write_token_summary<W: Write>(summary: &GoogleOAuthTokenSummary, stdout: &mut
     } else {
         "fehlt"
     };
-    writeln!(
+    write!(
         stdout,
-        "Gespeicherte Client-ID: {}",
-        summary.masked_client_id
+        "Gespeicherte Client-ID: {}\n\
+         Gewährter Scope: {}\n\
+         API-Modus: {}\n\
+         Access-Token: {access_label}\n\
+         Refresh-Token: {refresh_label}\n",
+        summary.masked_client_id,
+        summary.scope,
+        api_mode_label(&summary.scope),
     )?;
-    writeln!(stdout, "Gewährter Scope: {}", summary.scope)?;
-    writeln!(stdout, "Access-Token: {access_label}")?;
-    writeln!(stdout, "Refresh-Token: {refresh_label}")?;
     Ok(())
+}
+
+fn api_mode_label(scope: &str) -> &'static str {
+    match GoogleOAuthScope::detect_from_granted_scopes(scope) {
+        Some(GoogleOAuthScope::DocumentsReadonly) => {
+            "Google Docs API v1 (documents.readonly, > 10 MB)"
+        }
+        Some(GoogleOAuthScope::DriveReadonly) => {
+            "Google Drive Export-API (drive.readonly, bis 10 MB)"
+        }
+        None => "unbekannt (bitte erneut anmelden)",
+    }
 }
 
 async fn handle_logout<W: Write>(
@@ -392,7 +455,9 @@ mod tests {
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
 
+    use crate::args::GoogleAuthScopeArg;
     use merge_tracks_core::{
+        GOOGLE_DOCS_READONLY_SCOPE, GOOGLE_DRIVE_READONLY_SCOPE,
         GOOGLE_OAUTH_STORAGE_SCHEMA_VERSION, InMemoryGoogleOAuthStore, SimulatedKeyringFailure,
         StoredGoogleOAuth,
     };
@@ -465,6 +530,7 @@ mod tests {
             token_url: format!("{base}/token"),
             revoke_url: format!("{base}/revoke"),
             drive_export_base_url: format!("{base}/drive/v3/files"),
+            docs_api_base_url: format!("{base}/docs/v1/documents"),
         }
     }
 
@@ -516,6 +582,7 @@ mod tests {
             credentials: None,
             client_id: None,
             client_secret_stdin: false,
+            scope: None,
             no_browser: false,
             timeout: 10,
         };
@@ -562,6 +629,7 @@ mod tests {
             credentials: None,
             client_id: None,
             client_secret_stdin: false,
+            scope: None,
             no_browser: false,
             timeout: 5,
         };
@@ -608,6 +676,7 @@ mod tests {
             credentials: None,
             client_id: None,
             client_secret_stdin: false,
+            scope: None,
             no_browser: false,
             timeout: 10,
         };
@@ -735,5 +804,102 @@ mod tests {
         assert!(out_local.contains("entfernt"));
         assert!(!out_local.contains("widerrufen"));
         assert!(!store_local.has_stored_cached());
+    }
+
+    async fn run_login_with_scope(
+        store: &dyn GoogleOAuthStore,
+        env_creds: Option<&GoogleOAuthClientCredentials>,
+        scope: Option<GoogleAuthScopeArg>,
+        endpoints: GoogleOAuthEndpoints,
+    ) -> (String, String) {
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = Cursor::new(b"");
+        let mut stdout = Vec::new();
+        let mut prompt = MockSecretPrompt {
+            value: String::new(),
+        };
+        let mut browser = CallbackBrowserOpener {
+            opened: Arc::clone(&opened),
+            trigger_callback: true,
+        };
+        let mut io = GoogleAuthCommandIo {
+            reader: &mut reader,
+            stdout: &mut stdout,
+            stdin_is_tty: false,
+            secret_prompt: &mut prompt,
+            browser_opener: &mut browser,
+            endpoints,
+        };
+        let action = GoogleAuthCommand::Login {
+            credentials: None,
+            client_id: None,
+            client_secret_stdin: false,
+            scope,
+            no_browser: false,
+            timeout: 10,
+        };
+        run_google_auth_command(&action, store, env_creds, &mut io)
+            .await
+            .expect("scoped login ok");
+        let auth_url = opened.lock().expect("lock")[0].clone();
+        (auth_url, String::from_utf8(stdout).expect("utf-8"))
+    }
+
+    #[tokio::test]
+    async fn login_supports_documents_readonly_preserves_scope_and_reports_api_mode() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.scoped",
+                "refresh_token": "1//scoped",
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+
+        let store = InMemoryGoogleOAuthStore::empty();
+        let env_creds = sample_creds();
+        let endpoints = mock_endpoints(&server.uri());
+
+        // 1. Login mit --scope documents.readonly.
+        let (url_docs, out_docs) = run_login_with_scope(
+            &store,
+            Some(&env_creds),
+            Some(GoogleAuthScopeArg::DocumentsReadonly),
+            endpoints.clone(),
+        )
+        .await;
+        assert_eq!(
+            find_query(&reqwest::Url::parse(&url_docs).expect("url"), "scope"),
+            GOOGLE_DOCS_READONLY_SCOPE
+        );
+        assert!(out_docs.contains(GOOGLE_DOCS_READONLY_SCOPE));
+
+        // 2. Status zeigt unterstützte Scopes & Google Docs API v1.
+        let status = run_capture(&GoogleAuthCommand::Status, &store, endpoints.clone()).await;
+        assert!(status.contains("drive.readonly"));
+        assert!(status.contains("documents.readonly"));
+        assert!(status.contains("Google Docs API v1"));
+
+        // 3. Re-Login ohne --scope behält documents.readonly bei.
+        let (url_relogin, _) = run_login_with_scope(&store, None, None, endpoints.clone()).await;
+        assert_eq!(
+            find_query(&reqwest::Url::parse(&url_relogin).expect("url"), "scope"),
+            GOOGLE_DOCS_READONLY_SCOPE
+        );
+
+        // 4. Explizites --scope drive.readonly wechselt zurück.
+        let (url_drive, _) = run_login_with_scope(
+            &store,
+            None,
+            Some(GoogleAuthScopeArg::DriveReadonly),
+            endpoints,
+        )
+        .await;
+        assert_eq!(
+            find_query(&reqwest::Url::parse(&url_drive).expect("url"), "scope"),
+            GOOGLE_DRIVE_READONLY_SCOPE
+        );
     }
 }

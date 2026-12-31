@@ -1,8 +1,12 @@
 //! Modulare Libadwaita-UI-Sektion für die Google-Docs-OAuth2-Verwaltung.
 //!
-//! Sämtliche `adw::ActionRow`-Instanzen werden über
-//! [`crate::ui_sections::build_plain_action_row`] mit deaktiviertem
+//! Sämtliche Libadwaita-Rows werden über
+//! [`crate::ui_sections::build_plain_action_row`] bzw.
+//! [`crate::ui_sections::build_plain_combo_row`] mit deaktiviertem
 //! Pango-Markup erzeugt, damit Sonderzeichen keine `Gtk-WARNING` auslösen.
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use merge_tracks_core::KeyringAvailability;
 use relm4::ComponentSender;
@@ -12,7 +16,9 @@ use relm4::gtk;
 
 use crate::app::{App, AppMsg, DialogMsg, GoogleOAuthMsg};
 use crate::google_oauth_state::{GoogleOAuthState, GoogleOAuthViewStatus};
-use crate::ui_sections::{build_plain_action_row, build_preferences_group, suffix_button};
+use crate::ui_sections::{
+    build_plain_action_row, build_plain_combo_row, build_preferences_group, suffix_button,
+};
 
 /// Widget-Handles der Sektion „Google Docs OAuth2“ im Tab „Vorbereitung“.
 #[derive(Debug)]
@@ -24,6 +30,7 @@ pub struct GoogleOAuthSectionWidgets {
     refresh_btn: gtk::Button,
     unlock_btn: gtk::Button,
     logout_btn: gtk::Button,
+    scope_row: adw::ComboRow,
     details_row: adw::ActionRow,
     primary_login_btn: gtk::Button,
     choose_json_btn: gtk::Button,
@@ -37,7 +44,7 @@ pub struct GoogleOAuthSectionWidgets {
 
 impl GoogleOAuthSectionWidgets {
     /// Erzeugt die komplette Google-Docs-OAuth2-Sektion und verbindet alle Signale.
-    pub fn build(sender: &ComponentSender<App>) -> Self {
+    pub fn build(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) -> Self {
         let group = build_preferences_group("Google Docs OAuth2");
         group.set_description(Some(
             "Optional für private Google Docs – öffentliche Links und lokale Dateien funktionieren ohne Anmeldung.",
@@ -45,10 +52,12 @@ impl GoogleOAuthSectionWidgets {
 
         let (status_row, status_icon, refresh_btn, unlock_btn, logout_btn) =
             build_status_row(sender);
+        let scope_row = build_scope_row(sender, syncing);
         let (details_row, primary_login_btn, choose_json_btn) = build_account_row(sender);
         let login_widgets = build_active_login_box(sender);
 
         group.add(&status_row);
+        group.add(&scope_row);
         group.add(&details_row);
         group.add(&login_widgets.box_widget);
 
@@ -59,6 +68,7 @@ impl GoogleOAuthSectionWidgets {
             refresh_btn,
             unlock_btn,
             logout_btn,
+            scope_row,
             details_row,
             primary_login_btn,
             choose_json_btn,
@@ -72,10 +82,28 @@ impl GoogleOAuthSectionWidgets {
     }
 
     /// Synchronisiert alle Anzeigen und Buttons mit dem aktuellen [`GoogleOAuthState`].
-    pub fn sync(&self, state: &GoogleOAuthState, pipeline_busy: bool) {
+    pub fn sync(&self, state: &GoogleOAuthState, pipeline_busy: bool, syncing: &Rc<Cell<bool>>) {
         self.sync_status_row(state, pipeline_busy);
+        self.sync_scope_row(state, pipeline_busy, syncing);
         self.sync_account_row(state, pipeline_busy);
         self.sync_active_login_box(state);
+    }
+
+    fn sync_scope_row(
+        &self,
+        state: &GoogleOAuthState,
+        pipeline_busy: bool,
+        syncing: &Rc<Cell<bool>>,
+    ) {
+        self.scope_row.set_subtitle(&state.scope_subtitle());
+        self.scope_row
+            .set_sensitive(!pipeline_busy && !state.is_busy());
+        let target_idx = state.selected_scope_index();
+        if self.scope_row.selected() != target_idx {
+            let prev = syncing.replace(true);
+            self.scope_row.set_selected(target_idx);
+            syncing.set(prev);
+        }
     }
 
     fn sync_status_row(&self, state: &GoogleOAuthState, pipeline_busy: bool) {
@@ -196,10 +224,32 @@ fn build_status_row(
     (status_row, status_icon, refresh_btn, unlock_btn, logout_btn)
 }
 
+fn build_scope_row(sender: &ComponentSender<App>, syncing: &Rc<Cell<bool>>) -> adw::ComboRow {
+    let row = build_plain_combo_row(
+        "Zugriffs-Scope",
+        Some("Google Drive Export-API (Standard, exakter Klartext-Export bis 10 MB)"),
+    );
+    let model = gtk::StringList::new(&[
+        "drive.readonly (Standard, ≤ 10 MB)",
+        "documents.readonly (Docs API, > 10 MB)",
+    ]);
+    row.set_model(Some(&model));
+    let tx = sender.clone();
+    let syncing_flag = Rc::clone(syncing);
+    row.connect_selected_notify(move |combo| {
+        if syncing_flag.get() {
+            return;
+        }
+        let scope = GoogleOAuthState::scope_from_index(combo.selected());
+        tx.input(AppMsg::GoogleOAuth(GoogleOAuthMsg::SelectScope(scope)));
+    });
+    row
+}
+
 fn build_account_row(sender: &ComponentSender<App>) -> (adw::ActionRow, gtk::Button, gtk::Button) {
     let details_row = build_plain_action_row(
         "Google-Konto & Scope",
-        Some("Scope: drive.readonly • Optional für private Google Docs"),
+        Some("Optional für private Google Docs"),
     );
     let choose_json_btn = suffix_button("JSON wählen…", sender.clone(), || {
         AppMsg::Dialog(DialogMsg::GoogleOAuthCredentials)

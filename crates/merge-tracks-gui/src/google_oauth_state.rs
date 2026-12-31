@@ -9,8 +9,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 use merge_tracks_core::{
-    GOOGLE_DRIVE_READONLY_SCOPE, GoogleOAuthError, GoogleOAuthTokenSummary, KeyringAvailability,
-    KeyringError, read_env_google_oauth_client_credentials,
+    GoogleOAuthError, GoogleOAuthScope, GoogleOAuthTokenSummary, KeyringAvailability, KeyringError,
+    read_env_google_oauth_client_credentials,
 };
 
 const REDACTED_MARKER: &str = "[REDACTED]";
@@ -97,6 +97,9 @@ pub struct GoogleOAuthState {
     pub active_login: Option<ActiveOAuthLogin>,
     /// `true`, während Abmeldung/Widerruf im Worker läuft.
     pub logout_in_progress: bool,
+    /// Für den nächsten Login bzw. Re-Login ausgewählter OAuth2-Scope.
+    pub selected_scope: GoogleOAuthScope,
+    scope_user_modified: bool,
     next_request_id: u64,
 }
 
@@ -111,7 +114,69 @@ impl GoogleOAuthState {
             env_masked_client_id,
             active_login: None,
             logout_in_progress: false,
+            selected_scope: GoogleOAuthScope::DriveReadonly,
+            scope_user_modified: false,
             next_request_id: 1,
+        }
+    }
+
+    /// Aktualisiert den vom Benutzer ausgewählten OAuth2-Scope für den nächsten Login.
+    pub fn select_scope(&mut self, scope: GoogleOAuthScope) {
+        if self.selected_scope != scope {
+            self.selected_scope = scope;
+            self.scope_user_modified = true;
+        }
+    }
+
+    /// Liefert den aktuell im Keyring gespeicherten API-Scope (sofern bekannt).
+    #[must_use]
+    pub fn active_token_scope(&self) -> Option<GoogleOAuthScope> {
+        self.summary
+            .as_ref()
+            .and_then(|s| GoogleOAuthScope::detect_from_granted_scopes(&s.scope))
+    }
+
+    /// Gibt `true` zurück, wenn der ausgewählte Scope vom gespeicherten Token abweicht.
+    #[must_use]
+    pub fn has_pending_scope_change(&self) -> bool {
+        self.active_token_scope()
+            .is_some_and(|active| active != self.selected_scope)
+    }
+
+    /// Liefert den Dropdown-Index für den ausgewählten Scope.
+    #[must_use]
+    pub const fn selected_scope_index(&self) -> u32 {
+        match self.selected_scope {
+            GoogleOAuthScope::DriveReadonly => 0,
+            GoogleOAuthScope::DocumentsReadonly => 1,
+        }
+    }
+
+    /// Wandelt einen Dropdown-Index in den entsprechenden [`GoogleOAuthScope`] um.
+    #[must_use]
+    pub const fn scope_from_index(idx: u32) -> GoogleOAuthScope {
+        match idx {
+            1 => GoogleOAuthScope::DocumentsReadonly,
+            _ => GoogleOAuthScope::DriveReadonly,
+        }
+    }
+
+    /// Liefert die erklärende Unterzeile für die Scope-Auswahl.
+    #[must_use]
+    pub fn scope_subtitle(&self) -> String {
+        if self.has_pending_scope_change() {
+            return format!(
+                "Gewechselt auf {} – bitte „Erneut anmelden“ klicken, um den Scope zu übernehmen",
+                self.selected_scope.short_name()
+            );
+        }
+        match self.selected_scope {
+            GoogleOAuthScope::DriveReadonly => {
+                "Google Drive Export-API (Standard, exakter Klartext-Export bis 10 MB)".to_owned()
+            }
+            GoogleOAuthScope::DocumentsReadonly => {
+                "Google Docs API v1 (datensparsamer, Multi-Tab & Dokumente > 10 MB)".to_owned()
+            }
         }
     }
 
@@ -233,6 +298,10 @@ impl GoogleOAuthState {
         self.active_login = None;
         self.corrupt_note = None;
         self.availability = Some(KeyringAvailability::Stored);
+        if let Some(detected) = GoogleOAuthScope::detect_from_granted_scopes(&summary.scope) {
+            self.selected_scope = detected;
+        }
+        self.scope_user_modified = false;
         self.summary = Some(summary);
         true
     }
@@ -275,6 +344,7 @@ impl GoogleOAuthState {
         self.availability = Some(KeyringAvailability::Empty);
         self.summary = None;
         self.corrupt_note = None;
+        self.scope_user_modified = false;
     }
 
     /// Schließt eine fehlgeschlagene Abmeldung ab und aktualisiert ggf. die Keyring-Verfügbarkeit.
@@ -292,6 +362,13 @@ impl GoogleOAuthState {
         summary: Option<GoogleOAuthTokenSummary>,
         corrupt_note: Option<String>,
     ) {
+        if !self.scope_user_modified
+            && let Some(detected) = summary
+                .as_ref()
+                .and_then(|s| GoogleOAuthScope::detect_from_granted_scopes(&s.scope))
+        {
+            self.selected_scope = detected;
+        }
         self.availability = Some(availability);
         self.summary = summary;
         self.corrupt_note = corrupt_note;
@@ -385,13 +462,15 @@ impl GoogleOAuthState {
                 format_short_scope(&summary.scope)
             );
         }
+        let scope_name = self.selected_scope.short_name();
         if let Some(masked) = &self.env_masked_client_id {
             return format!(
-                "Umgebung: {masked} • Scope: drive.readonly • Optional (öffentliche Docs ohne Anmeldung)"
+                "Umgebung: {masked} • Scope: {scope_name} • Optional (öffentliche Docs ohne Anmeldung)"
             );
         }
-        "Scope: drive.readonly • Optional für private Google Docs (Desktop-App client_secret_*.json)"
-            .to_owned()
+        format!(
+            "Scope: {scope_name} • Optional für private Google Docs (Desktop-App client_secret_*.json)"
+        )
     }
 
     /// Liefert das Label des primären Login-Buttons.
@@ -426,13 +505,12 @@ impl GoogleOAuthState {
     }
 }
 
-/// Kürzt den Google-Drive-Readonly-Scope für eine kompakte GUI-Darstellung.
+/// Kürzt bekannte Google-OAuth2-Scopes für eine kompakte GUI-Darstellung.
 #[must_use]
 pub fn format_short_scope(scope: &str) -> &str {
-    if scope.trim() == GOOGLE_DRIVE_READONLY_SCOPE {
-        "drive.readonly"
-    } else {
-        scope
+    match GoogleOAuthScope::detect_from_granted_scopes(scope) {
+        Some(known) => known.short_name(),
+        None => scope,
     }
 }
 
@@ -530,6 +608,7 @@ fn format_other_oauth_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use merge_tracks_core::{GOOGLE_DOCS_READONLY_SCOPE, GOOGLE_DRIVE_READONLY_SCOPE};
 
     fn sample_summary(valid: bool, has_refresh: bool) -> GoogleOAuthTokenSummary {
         GoogleOAuthTokenSummary {
@@ -723,6 +802,10 @@ mod tests {
             format_short_scope(GOOGLE_DRIVE_READONLY_SCOPE),
             "drive.readonly"
         );
+        assert_eq!(
+            format_short_scope(GOOGLE_DOCS_READONLY_SCOPE),
+            "documents.readonly"
+        );
         assert_eq!(format_short_scope("custom.scope"), "custom.scope");
         assert!(format_token_status(&sample_summary(true, false)).contains("kein Refresh-Token"));
 
@@ -748,5 +831,59 @@ mod tests {
             reason: "typ web".to_owned(),
         });
         assert!(cred_title.contains("Konfiguration"));
+    }
+
+    #[test]
+    fn scope_selection_syncs_from_stored_token_and_preserves_manual_choice() {
+        let mut state = GoogleOAuthState::new(None);
+        assert_eq!(state.selected_scope, GoogleOAuthScope::DriveReadonly);
+        assert_eq!(state.selected_scope_index(), 0);
+        assert!(!state.has_pending_scope_change());
+
+        let docs_summary = GoogleOAuthTokenSummary {
+            scope: GOOGLE_DOCS_READONLY_SCOPE.to_owned(),
+            ..sample_summary(true, true)
+        };
+        state.apply_checked(KeyringAvailability::Stored, Some(docs_summary), None);
+        assert_eq!(state.selected_scope, GoogleOAuthScope::DocumentsReadonly);
+        assert_eq!(state.selected_scope_index(), 1);
+        assert!(state.scope_subtitle().contains("Google Docs API v1"));
+
+        state.select_scope(GoogleOAuthScope::DriveReadonly);
+        assert!(state.has_pending_scope_change());
+        assert!(state.scope_subtitle().contains("Erneut anmelden"));
+
+        // Hintergrund-Check darf manuelle Scope-Auswahl nicht überschreiben.
+        let docs_summary_again = GoogleOAuthTokenSummary {
+            scope: GOOGLE_DOCS_READONLY_SCOPE.to_owned(),
+            ..sample_summary(true, true)
+        };
+        state.apply_checked(KeyringAvailability::Stored, Some(docs_summary_again), None);
+        assert_eq!(state.selected_scope, GoogleOAuthScope::DriveReadonly);
+    }
+
+    #[test]
+    fn scope_selection_resets_pending_flag_on_login_and_maps_indices() {
+        let mut state = GoogleOAuthState::new(None);
+        let docs_summary = GoogleOAuthTokenSummary {
+            scope: GOOGLE_DOCS_READONLY_SCOPE.to_owned(),
+            ..sample_summary(true, true)
+        };
+        state.apply_checked(KeyringAvailability::Stored, Some(docs_summary), None);
+        state.select_scope(GoogleOAuthScope::DriveReadonly);
+        assert!(state.has_pending_scope_change());
+
+        let id = state.begin_login();
+        assert!(state.finish_login_success(id, sample_summary(true, true)));
+        assert!(!state.has_pending_scope_change());
+        assert_eq!(state.selected_scope, GoogleOAuthScope::DriveReadonly);
+        assert_eq!(
+            GoogleOAuthState::scope_from_index(1),
+            GoogleOAuthScope::DocumentsReadonly
+        );
+        assert_eq!(
+            GoogleOAuthState::scope_from_index(0),
+            GoogleOAuthScope::DriveReadonly
+        );
     }
 }

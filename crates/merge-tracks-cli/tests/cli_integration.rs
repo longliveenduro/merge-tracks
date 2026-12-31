@@ -415,6 +415,23 @@ fn google_auth_help_status_and_login_behave_cleanly_without_dbus() {
         assert!(help_out.contains(cmd), "missing {cmd} in help");
     }
 
+    let login_help = cli_cmd(&home, &xdg)
+        .args(["google-auth", "login", "--help"])
+        .output()
+        .expect("run google-auth login --help");
+    assert!(
+        login_help.status.success(),
+        "stderr: {}",
+        stderr_str(&login_help)
+    );
+    let login_help_out = stdout_str(&login_help);
+    for token in ["--scope", "drive.readonly", "documents.readonly"] {
+        assert!(
+            login_help_out.contains(token),
+            "missing {token} in login --help"
+        );
+    }
+
     let status = cli_cmd(&home, &xdg)
         .args(["google-auth", "status"])
         .env_remove("MERGE_TRACKS_GOOGLE_CLIENT_ID")

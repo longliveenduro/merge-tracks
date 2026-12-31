@@ -25,9 +25,13 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::config::{Config, MetadataDefaults};
+use crate::google_docs_api::{
+    GOOGLE_DOCS_API_JSON_SIZE_FACTOR, extract_text_from_google_docs_json,
+};
 use crate::google_oauth::{
-    GoogleOAuthEndpoints, GoogleOAuthError, GoogleOAuthStore, StoredGoogleOAuth,
-    build_drive_export_url, is_loopback_host, refresh_access_token, resolve_valid_access_token,
+    GoogleOAuthEndpoints, GoogleOAuthError, GoogleOAuthScope, GoogleOAuthStore, StoredGoogleOAuth,
+    build_docs_api_url, build_drive_export_url, is_loopback_host, refresh_access_token,
+    resolve_valid_access_token,
 };
 use crate::keyring::KeyringError;
 
@@ -59,6 +63,8 @@ const MAX_HEADING_CHARS: usize = 160;
 const MAX_SUBTITLE_CHARS: usize = 100;
 const MAX_VARIANT_LABEL_CHARS: usize = 80;
 const MAX_BONUS_EXTENDED_CHARS: usize = 60;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_API_ERROR_REASON_CHARS: usize = 300;
 
 const FRONT_MATTER_KEYWORDS: &[&str] = &[
     "vorwort",
@@ -152,7 +158,7 @@ pub enum TranscriptError {
 
     /// Das private Google Doc überschreitet das 10-MB-Exportlimit der Drive Export-API.
     #[error(
-        "Google Doc '{url}' überschreitet das Exportlimit von 10 MB der Google Drive Export-API (`exportSizeLimitExceeded`). Bitte das Dokument in Google Docs lokal als .txt herunterladen und per --transcript-file übergeben."
+        "Google Doc '{url}' überschreitet das Exportlimit von 10 MB der Google Drive Export-API (`exportSizeLimitExceeded`). Bitte auf `--scope documents.readonly` wechseln (CLI: `merge-tracks google-auth login --scope documents.readonly` bzw. GUI „Google Docs OAuth2“; siehe docs/GOOGLE_OAUTH2.md) oder das Dokument lokal als .txt herunterladen und per --transcript-file übergeben."
     )]
     DriveExportSizeLimitExceeded {
         /// Betroffene URL.
@@ -167,6 +173,26 @@ pub enum TranscriptError {
         /// Betroffene URL.
         url: String,
         /// Kurze Fehlerbeschreibung (ohne Geheimnisse).
+        reason: String,
+    },
+
+    /// Die Google Docs API v1 lehnte den Zugriff mit HTTP 403 ab.
+    #[error(
+        "Google Docs API verweigerte den Zugriff auf '{url}' ({reason}). Bitte prüfen, ob die Google Docs API im Cloud-Projekt aktiviert ist, der Scope `documents.readonly` gewährt wurde und das angemeldete Konto Leserechte besitzt."
+    )]
+    DocsApiAccessDenied {
+        /// Betroffene URL.
+        url: String,
+        /// Kurze Fehlerbeschreibung (ohne Geheimnisse).
+        reason: String,
+    },
+
+    /// Die JSON-Antwort der Google Docs API v1 konnte nicht geparst werden.
+    #[error("Ungültige JSON-Antwort der Google Docs API für '{url}': {reason}")]
+    DocsApiInvalidResponse {
+        /// Betroffene URL.
+        url: String,
+        /// Kurze Fehlerbeschreibung.
         reason: String,
     },
 
@@ -1076,7 +1102,14 @@ async fn fetch_google_doc_ref_with_oauth(
         Some(token) => token,
         None => return Err(TranscriptError::AuthenticationRequired { url, reason }),
     };
-    fetch_via_drive_export_api(doc_ref, &stored, auth, options).await
+    match stored.resolved_scope() {
+        Some(GoogleOAuthScope::DocumentsReadonly) => {
+            fetch_via_docs_api(doc_ref, &stored, auth, options).await
+        }
+        Some(GoogleOAuthScope::DriveReadonly) | None => {
+            fetch_via_drive_export_api(doc_ref, &stored, auth, options).await
+        }
+    }
 }
 
 async fn resolve_stored_token_for_doc(
@@ -1110,27 +1143,44 @@ async fn fetch_via_drive_export_api(
             url: doc_ref.original_url.clone(),
             source,
         })?;
-    let client = build_http_client(&drive_url, options)?;
-    let response = send_drive_export_get(
-        &client,
-        &drive_url,
-        stored.access_token(),
-        &doc_ref.original_url,
-    )
-    .await?;
-    if response.status() == StatusCode::UNAUTHORIZED && stored.has_refresh_token() {
-        let refreshed =
-            refresh_and_persist_token(stored, auth, &doc_ref.original_url, options).await?;
-        let retry_response = send_drive_export_get(
-            &client,
-            &drive_url,
-            refreshed.access_token(),
-            &doc_ref.original_url,
-        )
-        .await?;
-        return read_drive_export_response(retry_response, doc_ref, options.max_bytes).await;
-    }
+    let response =
+        send_authenticated_get_with_retry(&drive_url, &doc_ref.original_url, stored, auth, options)
+            .await?;
     read_drive_export_response(response, doc_ref, options.max_bytes).await
+}
+
+async fn fetch_via_docs_api(
+    doc_ref: GoogleDocRef,
+    stored: &StoredGoogleOAuth,
+    auth: &GoogleDocAuth<'_>,
+    options: &FetchOptions,
+) -> Result<RawTranscript, TranscriptError> {
+    let docs_url = build_docs_api_url(&auth.endpoints.docs_api_base_url, &doc_ref.doc_id).map_err(
+        |source| TranscriptError::OAuthFailed {
+            url: doc_ref.original_url.clone(),
+            source,
+        },
+    )?;
+    let response =
+        send_authenticated_get_with_retry(&docs_url, &doc_ref.original_url, stored, auth, options)
+            .await?;
+    read_docs_api_response(response, doc_ref, options.max_bytes).await
+}
+
+async fn send_authenticated_get_with_retry(
+    api_url: &Url,
+    original_url: &str,
+    stored: &StoredGoogleOAuth,
+    auth: &GoogleDocAuth<'_>,
+    options: &FetchOptions,
+) -> Result<Response, TranscriptError> {
+    let client = build_http_client(api_url, options)?;
+    let response = send_bearer_get(&client, api_url, stored.access_token(), original_url).await?;
+    if response.status() == StatusCode::UNAUTHORIZED && stored.has_refresh_token() {
+        let refreshed = refresh_and_persist_token(stored, auth, original_url, options).await?;
+        return send_bearer_get(&client, api_url, refreshed.access_token(), original_url).await;
+    }
+    Ok(response)
 }
 
 async fn refresh_and_persist_token(
@@ -1155,14 +1205,14 @@ async fn refresh_and_persist_token(
     Ok(refreshed)
 }
 
-async fn send_drive_export_get(
+async fn send_bearer_get(
     client: &Client,
-    drive_url: &Url,
+    api_url: &Url,
     access_token: &str,
     original_url: &str,
 ) -> Result<Response, TranscriptError> {
     client
-        .get(drive_url.clone())
+        .get(api_url.clone())
         .header(AUTHORIZATION, format!("Bearer {access_token}"))
         .send()
         .await
@@ -1180,10 +1230,7 @@ async fn read_drive_export_response(
     let status = response.status();
     let url_label = doc_ref.original_url.clone();
     if status == StatusCode::FORBIDDEN {
-        let bytes = read_response_bytes_limited(response, &url_label, max_bytes)
-            .await
-            .unwrap_or_default();
-        let body = String::from_utf8_lossy(&bytes);
+        let body = read_error_body_lossy(response, &url_label, max_bytes).await;
         return Err(classify_drive_forbidden_error(&url_label, &body));
     }
     if status == StatusCode::NOT_FOUND {
@@ -1200,28 +1247,72 @@ async fn read_drive_export_response(
     })
 }
 
-#[derive(Deserialize)]
-struct DriveApiErrorEnvelope {
-    error: Option<DriveApiErrorBody>,
+async fn read_docs_api_response(
+    response: Response,
+    doc_ref: GoogleDocRef,
+    max_bytes: usize,
+) -> Result<RawTranscript, TranscriptError> {
+    let status = response.status();
+    let url_label = doc_ref.original_url.clone();
+    if status == StatusCode::FORBIDDEN {
+        let body = read_error_body_lossy(response, &url_label, max_bytes).await;
+        return Err(classify_docs_api_forbidden_error(&url_label, &body));
+    }
+    ensure_success_status(status, &url_label)?;
+    let json_limit = max_bytes.saturating_mul(GOOGLE_DOCS_API_JSON_SIZE_FACTOR);
+    let bytes = read_response_bytes_limited(response, &url_label, json_limit).await?;
+    let json_text = std::str::from_utf8(&bytes).map_err(|source| TranscriptError::InvalidUtf8 {
+        source_label: url_label.clone(),
+        source,
+    })?;
+    let text = extract_text_from_google_docs_json(json_text).map_err(|err| {
+        TranscriptError::DocsApiInvalidResponse {
+            url: url_label.clone(),
+            reason: err.to_string(),
+        }
+    })?;
+    if text.len() > max_bytes {
+        return Err(TranscriptError::TooLarge {
+            source_label: url_label,
+            max_bytes,
+        });
+    }
+    Ok(RawTranscript {
+        source: TranscriptSource::GoogleDoc(doc_ref),
+        text,
+    })
+}
+
+async fn read_error_body_lossy(response: Response, url_label: &str, max_bytes: usize) -> String {
+    let limit = max_bytes.min(MAX_ERROR_BODY_BYTES);
+    let bytes = read_response_bytes_limited(response, url_label, limit)
+        .await
+        .unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[derive(Deserialize)]
-struct DriveApiErrorBody {
+struct ApiErrorEnvelope {
+    error: Option<ApiErrorBody>,
+}
+
+#[derive(Deserialize)]
+struct ApiErrorBody {
     message: Option<String>,
+    status: Option<String>,
     #[serde(default)]
-    errors: Vec<DriveApiErrorItem>,
+    errors: Vec<ApiErrorReasonItem>,
+    #[serde(default)]
+    details: Vec<ApiErrorReasonItem>,
 }
 
 #[derive(Deserialize)]
-struct DriveApiErrorItem {
+struct ApiErrorReasonItem {
     reason: Option<String>,
 }
 
 fn classify_drive_forbidden_error(url: &str, body: &str) -> TranscriptError {
-    let parsed = serde_json::from_str::<DriveApiErrorEnvelope>(body)
-        .ok()
-        .and_then(|env| env.error);
-    let Some(err_body) = parsed else {
+    let Some(err_body) = parse_api_error_body(body) else {
         return TranscriptError::DriveApiAccessDenied {
             url: url.to_owned(),
             reason: "HTTP 403".to_owned(),
@@ -1236,16 +1327,52 @@ fn classify_drive_forbidden_error(url: &str, body: &str) -> TranscriptError {
             url: url.to_owned(),
         };
     }
-    let reason = err_body
-        .errors
-        .iter()
-        .find_map(|item| item.reason.clone())
-        .or(err_body.message)
-        .unwrap_or_else(|| "HTTP 403".to_owned());
     TranscriptError::DriveApiAccessDenied {
+        url: url.to_owned(),
+        reason: extract_api_error_reason(&err_body),
+    }
+}
+
+fn classify_docs_api_forbidden_error(url: &str, body: &str) -> TranscriptError {
+    let reason = parse_api_error_body(body).map_or_else(
+        || "HTTP 403".to_owned(),
+        |err| extract_api_error_reason(&err),
+    );
+    TranscriptError::DocsApiAccessDenied {
         url: url.to_owned(),
         reason,
     }
+}
+
+fn parse_api_error_body(body: &str) -> Option<ApiErrorBody> {
+    serde_json::from_str::<ApiErrorEnvelope>(body)
+        .ok()
+        .and_then(|env| env.error)
+}
+
+fn extract_api_error_reason(err_body: &ApiErrorBody) -> String {
+    let raw = err_body
+        .details
+        .iter()
+        .find_map(|item| item.reason.as_deref())
+        .or_else(|| {
+            err_body
+                .errors
+                .iter()
+                .find_map(|item| item.reason.as_deref())
+        })
+        .or(err_body.status.as_deref())
+        .or(err_body.message.as_deref())
+        .unwrap_or("HTTP 403");
+    truncate_reason_chars(raw, MAX_API_ERROR_REASON_CHARS)
+}
+
+fn truncate_reason_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let prefix: String = text.chars().take(max_chars).collect();
+    format!("{prefix}…")
 }
 
 async fn fetch_export_url(
@@ -3016,6 +3143,335 @@ Closing words.\n";
         assert!(matches!(
             api_err,
             TranscriptError::DriveApiAccessDenied { reason, .. } if reason == "accessNotConfigured"
+        ));
+    }
+
+    fn docs_test_stored(expires_at_unix: u64, access: &str) -> StoredGoogleOAuth {
+        StoredGoogleOAuth {
+            scope: crate::google_oauth::GOOGLE_DOCS_READONLY_SCOPE.to_owned(),
+            ..oauth_test_stored(expires_at_unix, access)
+        }
+    }
+
+    fn lines_to_docs_paragraphs(lines: &[&str]) -> Vec<serde_json::Value> {
+        lines
+            .iter()
+            .map(|line| {
+                serde_json::json!({
+                    "paragraph": {
+                        "elements": [{ "textRun": { "content": format!("{line}\n") } }]
+                    }
+                })
+            })
+            .collect()
+    }
+
+    fn build_multitab_antichrist_json() -> serde_json::Value {
+        let normalized = normalize_transcript_text(ANTICHRIST_FIXTURE);
+        let lines: Vec<&str> = normalized.trim_end_matches('\n').split('\n').collect();
+        let split_ch1 = lines
+            .iter()
+            .position(|line| line.starts_with("I") && !line.contains(':'))
+            .expect("split ch1");
+        let split_ch25 = lines
+            .iter()
+            .position(|line| *line == "Kapitel 25")
+            .expect("split ch25")
+            .saturating_sub(1);
+        serde_json::json!({
+            "title": "Der Antichrist",
+            "tabs": [
+                {
+                    "tabProperties": { "tabId": "t.0", "title": "Vorwort" },
+                    "documentTab": {
+                        "body": { "content": lines_to_docs_paragraphs(&lines[..split_ch1]) }
+                    },
+                    "childTabs": [{
+                        "tabProperties": { "tabId": "t.1", "title": "Kapitel 1-15" },
+                        "documentTab": {
+                            "body": { "content": lines_to_docs_paragraphs(&lines[split_ch1..split_ch25]) }
+                        }
+                    }]
+                },
+                {
+                    "tabProperties": { "tabId": "t.2", "title": "Kapitel 25-58" },
+                    "documentTab": {
+                        "body": {
+                            "content": lines_to_docs_paragraphs(&lines[split_ch25..])
+                        }
+                    }
+                }
+            ]
+        })
+    }
+
+    fn mock_docs_endpoints(base: &str) -> GoogleOAuthEndpoints {
+        GoogleOAuthEndpoints {
+            token_url: format!("{base}/token"),
+            drive_export_base_url: format!("{base}/drive/v3/files"),
+            docs_api_base_url: format!("{base}/docs/v1/documents"),
+            ..GoogleOAuthEndpoints::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn docs_api_multitab_matches_plain_text_parser_output() {
+        use crate::google_oauth::{InMemoryGoogleOAuthStore, current_unix_secs};
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/export"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/docs/v1/documents/doc_123"))
+            .and(query_param("includeTabsContent", "true"))
+            .and(query_param(
+                "suggestionsViewMode",
+                "PREVIEW_WITHOUT_SUGGESTIONS",
+            ))
+            .and(header("authorization", "Bearer ya29.docs"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(build_multitab_antichrist_json()),
+            )
+            .mount(&server)
+            .await;
+
+        let store = InMemoryGoogleOAuthStore::with_stored(docs_test_stored(
+            current_unix_secs() + 600,
+            "ya29.docs",
+        ));
+        let auth = GoogleDocAuth::with_endpoints(&store, mock_docs_endpoints(&server.uri()));
+        let raw = fetch_google_doc_ref_with_oauth(
+            oauth_test_doc_ref(&server.uri()),
+            &FetchOptions::default(),
+            Some(&auth),
+        )
+        .await
+        .expect("docs api fetch succeeds");
+
+        let from_docs = parse_transcript(&raw, &TranscriptParseOptions::default()).expect("parse");
+        let from_plain =
+            parse_transcript_str(ANTICHRIST_FIXTURE, &TranscriptParseOptions::default())
+                .expect("plain parse");
+        assert_eq!(from_docs.book_title, from_plain.book_title);
+        assert_eq!(
+            from_docs.derived_track_offset,
+            from_plain.derived_track_offset
+        );
+        assert_eq!(
+            from_docs.effective_track_offset,
+            from_plain.effective_track_offset
+        );
+        assert_eq!(
+            from_docs.removed_prompt_blocks,
+            from_plain.removed_prompt_blocks
+        );
+        assert_eq!(from_docs.warnings, from_plain.warnings);
+        assert_eq!(from_docs.chapters, from_plain.chapters);
+        let requests = server.received_requests().await.expect("requests");
+        assert!(
+            requests
+                .iter()
+                .all(|req| !req.url.path().starts_with("/drive/")),
+            "Docs API scope darf Drive Export-API nicht aufrufen"
+        );
+    }
+
+    #[tokio::test]
+    async fn docs_api_refreshes_on_expiry_and_retries_once_on_401() {
+        use crate::google_oauth::{InMemoryGoogleOAuthStore, current_unix_secs};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/export"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/docs/v1/documents/doc_123"))
+            .and(header("authorization", "Bearer ya29.stale"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ya29.fresh-docs",
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/docs/v1/documents/doc_123"))
+            .and(header("authorization", "Bearer ya29.fresh-docs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tabs": [{
+                    "documentTab": {
+                        "body": { "content": lines_to_docs_paragraphs(&["Kapitel 1", "Docs Refreshed."]) }
+                    }
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let endpoints = mock_docs_endpoints(&server.uri());
+        let stale_store = InMemoryGoogleOAuthStore::with_stored(docs_test_stored(
+            current_unix_secs() + 600,
+            "ya29.stale",
+        ));
+        let auth_stale = GoogleDocAuth::with_endpoints(&stale_store, endpoints.clone());
+        let raw_retry = fetch_google_doc_ref_with_oauth(
+            oauth_test_doc_ref(&server.uri()),
+            &FetchOptions::default(),
+            Some(&auth_stale),
+        )
+        .await
+        .expect("docs api retry succeeds");
+        assert_eq!(raw_retry.text, "Kapitel 1\nDocs Refreshed.\n");
+
+        let expired_store = InMemoryGoogleOAuthStore::with_stored(docs_test_stored(1, "ya29.old"));
+        let auth_exp = GoogleDocAuth::with_endpoints(&expired_store, endpoints);
+        let raw_exp = fetch_google_doc_ref_with_oauth(
+            oauth_test_doc_ref(&server.uri()),
+            &FetchOptions::default(),
+            Some(&auth_exp),
+        )
+        .await
+        .expect("docs api expiry refresh succeeds");
+        assert_eq!(raw_exp.text, "Kapitel 1\nDocs Refreshed.\n");
+    }
+
+    #[tokio::test]
+    async fn docs_api_applies_size_limit_to_extracted_text() {
+        use crate::google_oauth::{InMemoryGoogleOAuthStore, current_unix_secs};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/export"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let auth_store = InMemoryGoogleOAuthStore::with_stored(docs_test_stored(
+            current_unix_secs() + 600,
+            "ya29.docs",
+        ));
+        let auth = GoogleDocAuth::with_endpoints(&auth_store, mock_docs_endpoints(&server.uri()));
+
+        // JSON größer als max_bytes, extrahierter Text aber <= max_bytes -> OK.
+        let small_text_big_json = format!(
+            "{{\"tabs\":[{{\"documentTab\":{{\"body\":{{\"content\":[{{\"paragraph\":{{\"elements\":[{{\"textRun\":{{\"content\":\"OK\\n\"}}}}]}}}}]}}}}}}]}}{}",
+            " ".repeat(120)
+        );
+        Mock::given(method("GET"))
+            .and(path("/docs/v1/documents/doc_123"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(small_text_big_json))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let opts = FetchOptions {
+            max_bytes: 50,
+            ..FetchOptions::default()
+        };
+        let raw_ok =
+            fetch_google_doc_ref_with_oauth(oauth_test_doc_ref(&server.uri()), &opts, Some(&auth))
+                .await
+                .expect("json overhead allowed");
+        assert_eq!(raw_ok.text, "OK\n");
+
+        // Extrahierter Text > max_bytes -> TooLarge.
+        let long_text_json = serde_json::json!({
+            "tabs": [{
+                "documentTab": {
+                    "body": { "content": lines_to_docs_paragraphs(&[&"A".repeat(80)]) }
+                }
+            }]
+        });
+        Mock::given(method("GET"))
+            .and(path("/docs/v1/documents/doc_123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(long_text_json))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            fetch_google_doc_ref_with_oauth(oauth_test_doc_ref(&server.uri()), &opts, Some(&auth))
+                .await,
+            Err(TranscriptError::TooLarge { max_bytes: 50, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn docs_api_handles_invalid_json_404_and_403_classification() {
+        use crate::google_oauth::{InMemoryGoogleOAuthStore, current_unix_secs};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/export"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let auth_store = InMemoryGoogleOAuthStore::with_stored(docs_test_stored(
+            current_unix_secs() + 600,
+            "ya29.docs",
+        ));
+        let auth = GoogleDocAuth::with_endpoints(&auth_store, mock_docs_endpoints(&server.uri()));
+
+        Mock::given(method("GET"))
+            .and(path("/docs/v1/documents/doc_123"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{broken"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            fetch_google_doc_ref_with_oauth(
+                oauth_test_doc_ref(&server.uri()),
+                &FetchOptions::default(),
+                Some(&auth)
+            )
+            .await,
+            Err(TranscriptError::DocsApiInvalidResponse { .. })
+        ));
+
+        Mock::given(method("GET"))
+            .and(path("/docs/v1/documents/doc_123"))
+            .respond_with(ResponseTemplate::new(404))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            fetch_google_doc_ref_with_oauth(
+                oauth_test_doc_ref(&server.uri()),
+                &FetchOptions::default(),
+                Some(&auth)
+            )
+            .await,
+            Err(TranscriptError::DocumentNotFound { .. })
+        ));
+
+        let svc_err = classify_docs_api_forbidden_error(
+            "https://docs.google.com/document/d/x",
+            r#"{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"SERVICE_DISABLED"}]}}"#,
+        );
+        assert!(matches!(
+            svc_err,
+            TranscriptError::DocsApiAccessDenied { reason, .. } if reason == "SERVICE_DISABLED"
+        ));
+        let perm_err = classify_docs_api_forbidden_error(
+            "https://docs.google.com/document/d/x",
+            r#"{"error":{"status":"PERMISSION_DENIED","message":"denied"}}"#,
+        );
+        assert!(matches!(
+            perm_err,
+            TranscriptError::DocsApiAccessDenied { reason, .. } if reason == "PERMISSION_DENIED"
         ));
     }
 }
