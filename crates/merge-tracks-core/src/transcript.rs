@@ -68,6 +68,7 @@ const MAX_API_ERROR_REASON_CHARS: usize = 300;
 
 const FRONT_MATTER_KEYWORDS: &[&str] = &[
     "vorwort",
+    "vorrede",
     "einleitung",
     "prolog",
     "vorbemerkung",
@@ -77,6 +78,78 @@ const FRONT_MATTER_KEYWORDS: &[&str] = &[
     "introduction",
     "prologue",
 ];
+
+const DIVISION_KEYWORDS: &[&str] = &[
+    "buch",
+    "teil",
+    "band",
+    "abteilung",
+    "abtheilung",
+    "abschnitt",
+    "hauptstück",
+    "book",
+    "part",
+    "volume",
+    "section",
+];
+
+const ORDINAL_WORDS: &[&str] = &[
+    "erstes",
+    "erster",
+    "erste",
+    "zweites",
+    "zweiter",
+    "zweite",
+    "drittes",
+    "dritter",
+    "dritte",
+    "viertes",
+    "vierter",
+    "vierte",
+    "fünftes",
+    "fünfter",
+    "fünfte",
+    "sechstes",
+    "sechster",
+    "sechste",
+    "siebtes",
+    "siebter",
+    "siebte",
+    "siebentes",
+    "siebenter",
+    "siebente",
+    "achtes",
+    "achter",
+    "achte",
+    "neuntes",
+    "neunter",
+    "neunte",
+    "zehntes",
+    "zehnter",
+    "zehnte",
+    "first",
+    "second",
+    "third",
+    "fourth",
+    "fifth",
+    "sixth",
+    "seventh",
+    "eighth",
+    "ninth",
+    "tenth",
+];
+
+const NON_TITLE_PREFIXES: &[&str] = &["*", "- ", "•", "<", "Ich:", "Du:", "—", "---"];
+
+const METADATA_INTRO_PREFIXES: &[&str] = &[
+    "vereinfachte zusammenfassung",
+    "zusammenfassung und freie gedanken",
+    "erstellt mit",
+    "generiert von",
+    "zusammengefasst von",
+];
+
+const PART_CHAPTER_SEPARATORS: &[&str] = &[" - ", " – ", " — ", " | ", ": "];
 
 const BACK_MATTER_KEYWORDS: &[&str] = &[
     "nachwort",
@@ -510,6 +583,9 @@ pub struct ChapterEntry {
     /// Optional erkannter Buchtitel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub book_title: Option<String>,
+    /// Optionaler Buchteil bzw. übergeordnete Abschnittsgruppe (z. B. `"Vorrede"`, `"Buch 1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_title: Option<String>,
     /// Berechnete ID3-Tracknummer inkl. Track-Offset.
     pub track_number: u32,
     /// Ob ein Bonus-Abschnitt (z. B. „Freie Gedanken“) angehängt ist.
@@ -915,7 +991,7 @@ pub fn parse_transcript(
         return Err(TranscriptError::EmptyTranscript);
     }
 
-    let raw_sections = collect_raw_sections(&cleaned)?;
+    let (preamble, raw_sections) = collect_raw_sections(&cleaned)?;
     if raw_sections.is_empty() {
         return Err(TranscriptError::NoChaptersFound);
     }
@@ -930,9 +1006,7 @@ pub fn parse_transcript(
         &mut effective_track_offset,
     );
     warnings.extend(detect_chapter_gaps(&chapters));
-    let book_title = chapters
-        .iter()
-        .find_map(|section| section.entry.book_title.clone());
+    let book_title = resolve_and_propagate_book_title(&mut chapters, &preamble);
 
     Ok(TranscriptDocument {
         source: raw.source.clone(),
@@ -943,6 +1017,24 @@ pub fn parse_transcript(
         removed_prompt_blocks,
         warnings,
     })
+}
+
+fn resolve_and_propagate_book_title(
+    chapters: &mut [ChapterSection],
+    preamble: &[String],
+) -> Option<String> {
+    let book_title = chapters
+        .iter()
+        .find_map(|section| section.entry.book_title.clone())
+        .or_else(|| extract_document_header_book_title(preamble));
+    if let Some(ref title) = book_title {
+        for section in chapters {
+            if section.entry.book_title.is_none() {
+                section.entry.book_title = Some(title.clone());
+            }
+        }
+    }
+    book_title
 }
 
 /// Komfortfunktion zum direkten Parsen eines Transcript-Textes ohne Datei/URL.
@@ -1683,20 +1775,31 @@ fn pop_trailing_roman_marker(kept: &mut Vec<&str>) {
 }
 
 fn should_exit_prompt_block(lines: &[&str], idx: usize, trimmed: &str) -> bool {
-    if parse_heading_line(trimmed).is_some() {
+    if parse_heading_line(trimmed).is_some() || is_part_before_numbered_chapter(lines, idx, trimmed)
+    {
         return true;
     }
     if !is_candidate_book_title_line(trimmed) {
         return false;
     }
-    next_non_empty_line(lines, idx + 1).is_some_and(|next| parse_heading_line(next).is_some())
+    next_non_empty_with_index(lines, idx + 1).is_some_and(|(next_idx, next)| {
+        parse_heading_line(next).is_some() || is_part_before_numbered_chapter(lines, next_idx, next)
+    })
 }
 
-fn next_non_empty_line<'a>(lines: &'a [&'a str], start: usize) -> Option<&'a str> {
+fn next_non_empty_with_index<'a>(lines: &'a [&'a str], start: usize) -> Option<(usize, &'a str)> {
     lines[start..]
         .iter()
-        .map(|line| line.trim())
-        .find(|line| !line.is_empty())
+        .enumerate()
+        .map(|(offset, line)| (start + offset, line.trim()))
+        .find(|(_, line)| !line.is_empty())
+}
+
+fn is_part_before_numbered_chapter(lines: &[&str], idx: usize, trimmed: &str) -> bool {
+    is_part_heading_line(trimmed)
+        && next_non_empty_with_index(lines, idx + 1).is_some_and(|(_, next)| {
+            parse_numbered_chapter_heading(strip_heading_decorators(next)).is_some()
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -1711,12 +1814,16 @@ struct ParsedHeading {
     subtitle: Option<String>,
     annotation: Option<String>,
     book_title: Option<String>,
+    part_title: Option<String>,
 }
 
 impl ParsedHeading {
     fn dedup_key(&self) -> ChapterKey {
         match self.kind {
-            ChapterKind::Chapter(number) => ChapterKey::Number(number),
+            ChapterKind::Chapter(number) => ChapterKey::Number {
+                part: self.part_title.as_deref().map(str::to_lowercase),
+                number,
+            },
             ChapterKind::FrontMatter | ChapterKind::BackMatter => {
                 ChapterKey::Named(self.canonical_title.to_lowercase())
             }
@@ -1726,7 +1833,7 @@ impl ParsedHeading {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ChapterKey {
-    Number(u32),
+    Number { part: Option<String>, number: u32 },
     Named(String),
 }
 
@@ -1769,14 +1876,74 @@ fn is_candidate_book_title_line(trimmed: &str) -> bool {
 }
 
 fn has_non_title_prefix(trimmed: &str) -> bool {
-    trimmed.starts_with('*')
-        || trimmed.starts_with("- ")
-        || trimmed.starts_with('•')
-        || trimmed.starts_with('<')
-        || trimmed.starts_with("Ich:")
-        || trimmed.starts_with("Du:")
-        || trimmed.starts_with('—')
-        || trimmed.starts_with("---")
+    NON_TITLE_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn is_metadata_intro_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_lowercase();
+    METADATA_INTRO_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Prüft, ob eine Zeile ein Buchteil bzw. eine Abschnittsgruppe ist (z. B. `Vorrede`, `Buch 1`, `Erstes Buch`).
+pub(crate) fn is_part_heading_line(raw_line: &str) -> bool {
+    let cleaned = strip_heading_decorators(raw_line);
+    if cleaned.is_empty() || cleaned.chars().count() > MAX_HEADING_CHARS || is_quoted_line(cleaned)
+    {
+        return false;
+    }
+    let (base, _) = split_trailing_parenthetical(cleaned);
+    let lower = base.to_lowercase();
+    FRONT_MATTER_KEYWORDS.contains(&lower.as_str())
+        || BACK_MATTER_KEYWORDS.contains(&lower.as_str())
+        || is_division_pair(base)
+}
+
+fn is_division_pair(text: &str) -> bool {
+    let mut parts = text.split_whitespace();
+    let (Some(first), Some(second), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    (is_division_keyword(first) && is_positive_number_or_roman(second))
+        || (is_ordinal_token(first) && is_division_keyword(second))
+}
+
+fn is_division_keyword(token: &str) -> bool {
+    let lower = token.to_lowercase();
+    DIVISION_KEYWORDS.contains(&lower.as_str())
+}
+
+fn is_positive_number_or_roman(token: &str) -> bool {
+    if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
+        return token.parse::<u32>().is_ok_and(|n| n > 0);
+    }
+    is_pure_roman_numeral(token)
+}
+
+fn is_pure_roman_numeral(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 12 && token.bytes().all(|byte| b"IVXLCDM".contains(&byte))
+}
+
+fn is_ordinal_token(token: &str) -> bool {
+    let lower = token.to_lowercase();
+    ORDINAL_WORDS.contains(&lower.as_str()) || is_numeric_ordinal(&lower)
+}
+
+fn is_numeric_ordinal(lower: &str) -> bool {
+    let digits = lower
+        .strip_suffix('.')
+        .or_else(|| lower.strip_suffix("st"))
+        .or_else(|| lower.strip_suffix("nd"))
+        .or_else(|| lower.strip_suffix("rd"))
+        .or_else(|| lower.strip_suffix("th"));
+    digits.is_some_and(|d| {
+        !d.is_empty()
+            && d.bytes().all(|b| b.is_ascii_digit())
+            && d.parse::<u32>().is_ok_and(|n| n > 0)
+    })
 }
 
 fn has_non_title_suffix(trimmed: &str) -> bool {
@@ -1805,7 +1972,40 @@ fn parse_heading_line(raw_line: &str) -> Option<ParsedHeading> {
 }
 
 fn parse_standalone_heading(cleaned: &str) -> Option<ParsedHeading> {
-    parse_numbered_chapter_heading(cleaned).or_else(|| parse_named_section_heading(cleaned))
+    parse_numbered_chapter_heading(cleaned)
+        .or_else(|| parse_part_prefixed_chapter_heading(cleaned))
+        .or_else(|| parse_named_section_heading(cleaned))
+}
+
+fn parse_part_prefixed_chapter_heading(cleaned: &str) -> Option<ParsedHeading> {
+    for sep in PART_CHAPTER_SEPARATORS {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = cleaned[search_from..].find(sep) {
+            let split_idx = search_from + rel_idx;
+            let left = cleaned[..split_idx].trim();
+            let right = cleaned[split_idx + sep.len()..].trim();
+            if let Some(parsed) = build_part_prefixed_heading(cleaned, left, right) {
+                return Some(parsed);
+            }
+            search_from = split_idx + sep.len();
+        }
+    }
+    None
+}
+
+fn build_part_prefixed_heading(cleaned: &str, left: &str, right: &str) -> Option<ParsedHeading> {
+    if !is_part_heading_line(left) {
+        return None;
+    }
+    let mut parsed = parse_numbered_chapter_heading(right)?;
+    let (base_part, part_annotation) = split_trailing_parenthetical(left);
+    parsed.part_title = Some(base_part.to_owned());
+    parsed.canonical_title = format!("{base_part} - {}", parsed.canonical_title);
+    if parsed.annotation.is_none() {
+        parsed.annotation = part_annotation.map(str::to_owned);
+    }
+    parsed.heading = cleaned.to_owned();
+    Some(parsed)
 }
 
 fn parse_combined_heading(cleaned: &str) -> Option<ParsedHeading> {
@@ -1856,6 +2056,7 @@ fn parse_numbered_chapter_heading(cleaned: &str) -> Option<ParsedHeading> {
         subtitle,
         annotation,
         book_title: None,
+        part_title: None,
     })
 }
 
@@ -1873,6 +2074,7 @@ fn parse_named_section_heading(cleaned: &str) -> Option<ParsedHeading> {
         subtitle,
         annotation,
         book_title: None,
+        part_title: None,
     })
 }
 
@@ -1951,61 +2153,204 @@ fn split_trailing_parenthetical(text: &str) -> (&str, Option<&str>) {
     (base, Some(annotation))
 }
 
-fn collect_raw_sections(cleaned: &str) -> Result<Vec<RawSection>, TranscriptError> {
+#[derive(Default)]
+struct LeadingHeadingContext {
+    book_title: Option<String>,
+    part_title: Option<String>,
+    annotation: Option<String>,
+    variant_label: Option<String>,
+}
+
+impl LeadingHeadingContext {
+    fn is_empty(&self) -> bool {
+        self.part_title.is_none() && self.book_title.is_none() && self.variant_label.is_none()
+    }
+}
+
+fn collect_raw_sections(cleaned: &str) -> Result<(Vec<String>, Vec<RawSection>), TranscriptError> {
+    let lines: Vec<&str> = cleaned.split('\n').collect();
+    let mut preamble: Vec<String> = Vec::new();
     let mut sections: Vec<RawSection> = Vec::new();
     let mut buffer: Vec<String> = Vec::new();
+    let mut active_part: Option<(String, u32)> = None;
 
-    for line in cleaned.split('\n') {
-        let Some(mut parsed) = parse_heading_line(line) else {
-            buffer.push(line.to_owned());
+    for (idx, line) in lines.iter().enumerate() {
+        let Some(parsed) = parse_section_heading_line(&lines, idx, line) else {
+            buffer.push((*line).to_owned());
             continue;
         };
-        let (book_title, title_annotation, variant_label) =
-            pop_leading_heading_context(&mut buffer);
-        if parsed.book_title.is_none() {
-            parsed.book_title = book_title;
-        }
-        if parsed.annotation.is_none() {
-            parsed.annotation = title_annotation;
-        }
-        if let Some(previous) = sections.last_mut() {
-            previous.lines = std::mem::take(&mut buffer);
-        } else {
-            buffer.clear();
-        }
-        sections.push(RawSection {
-            parsed,
-            variant_label,
-            lines: Vec::new(),
-        });
+        let section = build_raw_section(parsed, &mut buffer, &mut active_part);
+        store_section_buffer(&mut sections, &mut preamble, std::mem::take(&mut buffer));
+        sections.push(section);
     }
     if let Some(last) = sections.last_mut() {
         last.lines = buffer;
     }
-    Ok(sections)
+    Ok((preamble, sections))
+}
+
+fn parse_section_heading_line(lines: &[&str], idx: usize, line: &str) -> Option<ParsedHeading> {
+    if is_part_before_numbered_chapter(lines, idx, line.trim()) {
+        return None;
+    }
+    parse_heading_line(line)
+}
+
+fn build_raw_section(
+    mut parsed: ParsedHeading,
+    buffer: &mut Vec<String>,
+    active_part: &mut Option<(String, u32)>,
+) -> RawSection {
+    let allow_part = matches!(parsed.kind, ChapterKind::Chapter(_)) && parsed.part_title.is_none();
+    let ctx = pop_leading_heading_context(buffer, allow_part);
+    let variant_label = ctx.variant_label.clone();
+    let explicit_book = parsed.book_title.is_some() || ctx.book_title.is_some();
+    apply_heading_context(&mut parsed, ctx);
+    apply_implicit_part(&mut parsed, explicit_book, active_part);
+    RawSection {
+        parsed,
+        variant_label,
+        lines: Vec::new(),
+    }
+}
+
+fn store_section_buffer(
+    sections: &mut [RawSection],
+    preamble: &mut Vec<String>,
+    buffer: Vec<String>,
+) {
+    if let Some(previous) = sections.last_mut() {
+        previous.lines = buffer;
+    } else {
+        *preamble = buffer;
+    }
+}
+
+fn apply_heading_context(parsed: &mut ParsedHeading, ctx: LeadingHeadingContext) {
+    if let Some(part) = ctx.part_title {
+        parsed.canonical_title = format!("{part} - {}", parsed.canonical_title);
+        parsed.heading = format!("{part} - {}", parsed.heading);
+        parsed.part_title = Some(part);
+    }
+    if parsed.book_title.is_none() {
+        parsed.book_title = ctx.book_title;
+    }
+    if parsed.annotation.is_none() {
+        parsed.annotation = ctx.annotation;
+    }
+}
+
+fn apply_implicit_part(
+    parsed: &mut ParsedHeading,
+    explicit_book: bool,
+    active_part: &mut Option<(String, u32)>,
+) {
+    let ChapterKind::Chapter(number) = parsed.kind else {
+        *active_part = None;
+        return;
+    };
+    if let Some(ref part) = parsed.part_title {
+        *active_part = Some((part.clone(), number));
+        return;
+    }
+    if let Some((part, prev)) = active_part.as_mut()
+        && !explicit_book
+        && number > *prev
+    {
+        parsed.canonical_title = format!("{part} - {}", parsed.canonical_title);
+        parsed.heading = format!("{part} - {}", parsed.heading);
+        parsed.part_title = Some(part.clone());
+        *prev = number;
+        return;
+    }
+    *active_part = None;
 }
 
 fn pop_leading_heading_context(
     buffer: &mut Vec<String>,
-) -> (Option<String>, Option<String>, Option<String>) {
+    allow_part: bool,
+) -> LeadingHeadingContext {
     let saved_len = buffer.len();
     trim_trailing_blank_lines(buffer);
-    let mut book_title = None;
-    let mut annotation = None;
-    if let Some(last) = buffer.last()
-        && is_candidate_book_title_line(last.trim())
+    let mut ctx = LeadingHeadingContext::default();
+    if allow_part
+        && let Some((part, note)) = pop_matching_context_line(buffer, is_part_heading_line)
     {
-        let line = buffer.pop().unwrap_or_default();
-        let (base, note) = split_trailing_parenthetical(line.trim());
-        book_title = Some(base.to_owned());
-        annotation = note.map(str::to_owned);
-        trim_trailing_blank_lines(buffer);
+        ctx.part_title = Some(part);
+        ctx.annotation = note;
     }
-    let variant_label = pop_optional_variant_label(buffer);
-    if book_title.is_none() && variant_label.is_none() {
+    if let Some((book, note)) = pop_matching_context_line(buffer, is_book_title_context_line) {
+        ctx.book_title = Some(book);
+        if ctx.annotation.is_none() {
+            ctx.annotation = note;
+        }
+    }
+    ctx.variant_label = pop_optional_variant_label(buffer);
+    if ctx.is_empty() {
         buffer.truncate(saved_len);
     }
-    (book_title, annotation, variant_label)
+    ctx
+}
+
+fn is_book_title_context_line(trimmed: &str) -> bool {
+    is_candidate_book_title_line(trimmed) && !is_part_heading_line(trimmed)
+}
+
+fn pop_matching_context_line(
+    buffer: &mut Vec<String>,
+    predicate: fn(&str) -> bool,
+) -> Option<(String, Option<String>)> {
+    let last = buffer.last()?;
+    if !predicate(last.trim()) {
+        return None;
+    }
+    let line = buffer.pop().unwrap_or_default();
+    let (base, note) = split_trailing_parenthetical(line.trim());
+    trim_trailing_blank_lines(buffer);
+    Some((base.to_owned(), note.map(str::to_owned)))
+}
+
+fn extract_document_header_book_title(preamble: &[String]) -> Option<String> {
+    let (idx, first_raw) = preamble
+        .iter()
+        .enumerate()
+        .map(|(i, line)| (i, strip_heading_decorators(line)))
+        .find(|(_, line)| !line.is_empty())?;
+    let trimmed_dash = trim_trailing_header_dash(first_raw);
+    let has_trailing_dash = trimmed_dash.len() < first_raw.len();
+    if !is_header_book_title_candidate(trimmed_dash) {
+        return None;
+    }
+    if has_trailing_dash && let Some(next_line) = next_header_continuation(&preamble[idx + 1..]) {
+        return Some(format!("{trimmed_dash} - {next_line}"));
+    }
+    let (base, _) = split_trailing_parenthetical(trimmed_dash);
+    Some(base.to_owned())
+}
+
+fn trim_trailing_header_dash(text: &str) -> &str {
+    text.trim_end_matches(|ch: char| {
+        ch.is_whitespace() || ch == '-' || crate::sanitize::is_typographic_dash(ch)
+    })
+}
+
+fn is_header_book_title_candidate(text: &str) -> bool {
+    is_candidate_book_title_line(text)
+        && !is_part_heading_line(text)
+        && parse_heading_line(text).is_none()
+        && !is_metadata_intro_line(text)
+}
+
+fn next_header_continuation(rest: &[String]) -> Option<&str> {
+    let next = rest
+        .iter()
+        .map(|line| strip_heading_decorators(line))
+        .find(|line| !line.is_empty())?;
+    if !is_header_book_title_candidate(next) {
+        return None;
+    }
+    let (base, _) = split_trailing_parenthetical(next);
+    Some(base)
 }
 
 fn pop_optional_variant_label(buffer: &mut Vec<String>) -> Option<String> {
@@ -2129,6 +2474,7 @@ fn new_chapter_section(
         subtitle: parsed.subtitle,
         annotation: parsed.annotation,
         book_title: parsed.book_title,
+        part_title: parsed.part_title,
         track_number: 0,
         has_bonus_section: bonus_heading.is_some(),
         bonus_heading: bonus_heading.clone(),
@@ -2257,36 +2603,76 @@ fn recalculate_track_numbers(
 
     let mut front_counter = 0u32;
     let mut max_track = 0u32;
+    let mut part_bases: HashMap<String, u32> = HashMap::new();
     for (idx, section) in chapters.iter_mut().enumerate() {
         section.entry.toc_index = idx;
-        let track = match section.entry.kind {
-            ChapterKind::FrontMatter => {
-                front_counter = front_counter.saturating_add(1);
-                front_counter
-            }
-            ChapterKind::Chapter(number) => number.saturating_add(effective),
-            ChapterKind::BackMatter => max_track.saturating_add(1),
-        };
+        let track = assign_chapter_track_number(
+            section,
+            effective,
+            &mut front_counter,
+            &mut max_track,
+            &mut part_bases,
+        );
         section.entry.track_number = track;
         max_track = max_track.max(track);
     }
 }
 
+fn assign_chapter_track_number(
+    section: &ChapterSection,
+    effective: u32,
+    front_counter: &mut u32,
+    max_track: &mut u32,
+    part_bases: &mut HashMap<String, u32>,
+) -> u32 {
+    match section.entry.kind {
+        ChapterKind::FrontMatter => {
+            *front_counter = front_counter.saturating_add(1);
+            *front_counter
+        }
+        ChapterKind::Chapter(number) => match section.entry.part_title.as_deref() {
+            Some(part) => {
+                let base = *part_bases
+                    .entry(part.to_lowercase())
+                    .or_insert_with(|| (*max_track).max(effective));
+                base.saturating_add(number)
+            }
+            None => number.saturating_add(effective),
+        },
+        ChapterKind::BackMatter => max_track.saturating_add(1),
+    }
+}
+
 fn detect_chapter_gaps(chapters: &[ChapterSection]) -> Vec<TranscriptWarning> {
-    let mut numbers: Vec<u32> = chapters
-        .iter()
-        .filter_map(|section| section.entry.chapter_number)
-        .collect();
-    numbers.sort_unstable();
-    numbers.dedup();
-    numbers
-        .windows(2)
-        .filter(|pair| pair[1].saturating_sub(pair[0]) > 1)
-        .map(|pair| TranscriptWarning::ChapterNumberingGap {
-            after_chapter: pair[0],
-            before_chapter: pair[1],
-        })
-        .collect()
+    let mut grouped: Vec<(Option<String>, Vec<u32>)> = Vec::new();
+    let mut group_indices: HashMap<Option<String>, usize> = HashMap::new();
+    for section in chapters {
+        let Some(number) = section.entry.chapter_number else {
+            continue;
+        };
+        let key = section.entry.part_title.as_deref().map(str::to_lowercase);
+        let pos = *group_indices.entry(key.clone()).or_insert_with(|| {
+            let next = grouped.len();
+            grouped.push((key, Vec::new()));
+            next
+        });
+        grouped[pos].1.push(number);
+    }
+    let mut warnings = Vec::new();
+    for (_, mut numbers) in grouped {
+        numbers.sort_unstable();
+        numbers.dedup();
+        warnings.extend(
+            numbers
+                .windows(2)
+                .filter(|pair| pair[1].saturating_sub(pair[0]) > 1)
+                .map(|pair| TranscriptWarning::ChapterNumberingGap {
+                    after_chapter: pair[0],
+                    before_chapter: pair[1],
+                }),
+        );
+    }
+    warnings
 }
 
 #[cfg(test)]
@@ -3473,5 +3859,238 @@ Closing words.\n";
             perm_err,
             TranscriptError::DocsApiAccessDenied { reason, .. } if reason == "PERMISSION_DENIED"
         ));
+    }
+
+    const MORGENROETHE_FIXTURE: &str = "\u{FEFF}Morgenröthe - \r\n\
+Gedanken über die moralischen Vorurtheile\r\n\
+\r\n\
+Vereinfachte Zusammenfassung und freie Gedanken von\r\n\
+\r\n\
+Gemini 4 Carbon (Denktiefe \"High\")\r\n\
+\r\n\
+I:\r\n\
+Prompt 1:\r\n\
+—----------\r\n\
+Bitte erzähle nur den Teil (Vorrede, Kapitel 1) des Buches.\r\n\
+Beginne jedes Kapitel mit:\r\n\
+„Morgenröthe - Gedanken über die moralischen Vorurtheile - Vorrede - Kapitel [Nummer]“\r\n\
+\r\n\
+Prompt 2:\r\n\
+—----------\r\n\
+Bisheriger Gesprächsverlauf für dieses Kapitel bisher zwischen Dir und mir:\r\n\
+Ich: Zum Schluss, wie immer, eine Bonusrunde.\r\n\
+Morgenröthe - Gedanken über die moralischen Vorurtheile \r\n\
+Vorrede \r\n\
+Kapitel 1\r\n\
+\r\n\
+Wer dieses Buch aufschlägt, steigt hinab unter die Erde.\r\n\
+\r\n\
+Freie Gedanken der künstlichen Intelligenz\r\n\
+\r\n\
+Gedanken zur Vorrede.\r\n\
+\r\n\
+I\r\n\
+Prompt 1:\r\n\
+—----------\r\n\
+\r\n\
+Prompt 2:\r\n\
+—----------\r\n";
+
+    #[test]
+    fn morgenroethe_fixture_preserves_book_title_and_part_without_prompt_loss() {
+        let doc = parse_transcript_str(MORGENROETHE_FIXTURE, &TranscriptParseOptions::default())
+            .expect("morgenroethe should parse");
+
+        assert_eq!(doc.chapters.len(), 1);
+        assert_eq!(doc.derived_track_offset, 0);
+        assert_eq!(doc.effective_track_offset, 0);
+        assert_eq!(
+            doc.book_title.as_deref(),
+            Some("Morgenröthe - Gedanken über die moralischen Vorurtheile")
+        );
+
+        let entry = &doc.chapters[0].entry;
+        assert_eq!(entry.kind, ChapterKind::Chapter(1));
+        assert_eq!(entry.chapter_number, Some(1));
+        assert_eq!(entry.part_title.as_deref(), Some("Vorrede"));
+        assert_eq!(entry.canonical_title, "Vorrede - Kapitel 1");
+        assert_eq!(
+            entry.book_title.as_deref(),
+            Some("Morgenröthe - Gedanken über die moralischen Vorurtheile")
+        );
+        assert_eq!(entry.track_number, 1);
+        assert!(entry.has_bonus_section);
+        assert!(doc.chapters[0].body.contains("unter die Erde."));
+        assert!(!doc.chapters[0].full_text().contains("Prompt 1:"));
+    }
+
+    #[test]
+    fn multipart_book_avoids_collisions_tracks_parts_and_groups_gaps() {
+        let text = "\
+Morgenröthe - Gedanken über die moralischen Vorurtheile\n\
+Vorrede\n\
+Kapitel 1\n\
+Vorrede eins.\n\
+\n\
+Morgenröthe - Gedanken über die moralischen Vorurtheile\n\
+Vorrede\n\
+Kapitel 2\n\
+Vorrede zwei.\n\
+\n\
+Morgenröthe - Gedanken über die moralischen Vorurtheile\n\
+Buch 1\n\
+Kapitel 1\n\
+Buch eins, Kapitel eins.\n\
+\n\
+Morgenröthe - Gedanken über die moralischen Vorurtheile - Buch 1 - Kapitel 2\n\
+Buch eins, Kapitel zwei.\n\
+\n\
+Erstes Buch\n\
+Kapitel 1\n\
+Erstes Buch eins.\n\
+\n\
+Buch 2\n\
+Kapitel 1\n\
+Buch zwei eins.\n\
+\n\
+Kapitel 2\n\
+Buch zwei zwei.\n\
+\n\
+Kapitel 4\n\
+Buch zwei vier.\n";
+
+        let doc = parse_transcript_str(text, &TranscriptParseOptions::default())
+            .expect("multipart doc should parse");
+        assert_eq!(doc.chapters.len(), 8);
+        assert!(
+            !doc.warnings
+                .iter()
+                .any(|w| matches!(w, TranscriptWarning::DuplicateChapter { .. }))
+        );
+
+        let titles: Vec<&str> = doc
+            .chapters
+            .iter()
+            .map(|c| c.entry.canonical_title.as_str())
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Vorrede - Kapitel 1",
+                "Vorrede - Kapitel 2",
+                "Buch 1 - Kapitel 1",
+                "Buch 1 - Kapitel 2",
+                "Erstes Buch - Kapitel 1",
+                "Buch 2 - Kapitel 1",
+                "Buch 2 - Kapitel 2",
+                "Buch 2 - Kapitel 4",
+            ]
+        );
+        let tracks: Vec<u32> = doc.chapters.iter().map(|c| c.entry.track_number).collect();
+        assert_eq!(tracks, vec![1, 2, 3, 4, 5, 6, 7, 9]);
+        assert!(doc.chapters.iter().all(|c| {
+            c.entry.book_title.as_deref()
+                == Some("Morgenröthe - Gedanken über die moralischen Vorurtheile")
+        }));
+        assert_eq!(doc.warnings.len(), 1);
+        assert!(matches!(
+            doc.warnings[0],
+            TranscriptWarning::ChapterNumberingGap {
+                after_chapter: 2,
+                before_chapter: 4
+            }
+        ));
+    }
+
+    #[test]
+    fn standalone_vorrede_stays_front_matter_and_header_fallback_propagates() {
+        let standalone = "\
+Morgenröthe - Gedanken über die moralischen Vorurtheile\n\
+Vorrede\n\
+Fließtext der Vorrede.\n\
+\n\
+Kapitel 1\n\
+Erstes Kapitel.\n";
+        let doc = parse_transcript_str(standalone, &TranscriptParseOptions::default())
+            .expect("standalone vorrede");
+        assert_eq!(doc.chapters.len(), 2);
+        assert_eq!(doc.chapters[0].entry.kind, ChapterKind::FrontMatter);
+        assert_eq!(doc.chapters[0].entry.part_title, None);
+        assert_eq!(doc.chapters[0].entry.canonical_title, "Vorrede");
+        assert_eq!(doc.derived_track_offset, 1);
+        assert_eq!(doc.chapters[1].entry.track_number, 2);
+
+        let header_only = "\
+Morgenröthe - \n\
+Gedanken über die moralischen Vorurtheile\n\
+\n\
+Einleitungstext des Herausgebers.\n\
+\n\
+Kapitel 1\n\
+Text eins.\n\
+\n\
+Kapitel 2\n\
+Text zwei.\n";
+        let fallback_doc = parse_transcript_str(header_only, &TranscriptParseOptions::default())
+            .expect("header fallback");
+        let expected = "Morgenröthe - Gedanken über die moralischen Vorurtheile";
+        assert_eq!(fallback_doc.book_title.as_deref(), Some(expected));
+        assert!(
+            fallback_doc
+                .chapters
+                .iter()
+                .all(|c| c.entry.book_title.as_deref() == Some(expected))
+        );
+    }
+
+    #[test]
+    fn part_heading_detection_accepts_divisions_and_rejects_book_titles() {
+        for valid in [
+            "Vorrede",
+            "Vorwort",
+            "Nachwort",
+            "Buch 1",
+            "Buch II",
+            "Teil 2",
+            "Erstes Buch",
+            "1. Buch",
+            "2. Teil",
+            "Book 1",
+            "Part IV",
+            "First Book",
+            "Vorrede (Ausgabe 1886)",
+        ] {
+            assert!(
+                is_part_heading_line(valid),
+                "expected part heading: {valid}"
+            );
+        }
+        for invalid in [
+            "Buch der Lieder",
+            "Morgenröthe",
+            "Der Antichrist - Fluch auf das Christenthum",
+            "Kapitel 1",
+            "Buch 0",
+            "I:",
+        ] {
+            assert!(
+                !is_part_heading_line(invalid),
+                "must not match as part heading: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn header_fallback_does_not_merge_metadata_intro_line() {
+        let text = "\
+Morgenröthe -\n\
+Vereinfachte Zusammenfassung und freie Gedanken von\n\
+\n\
+Einleitungstext.\n\
+\n\
+Kapitel 1\n\
+Inhalt.\n";
+        let doc = parse_transcript_str(text, &TranscriptParseOptions::default()).expect("parse");
+        assert_eq!(doc.book_title.as_deref(), Some("Morgenröthe"));
     }
 }

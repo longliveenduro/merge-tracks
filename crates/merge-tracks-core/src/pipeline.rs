@@ -877,17 +877,17 @@ where
     F: FnMut(PipelineEvent),
 {
     let doc = transcript_doc?;
-    let by_index = chapter
+    let matched = chapter
         .matched_toc_index
-        .and_then(|idx| doc.chapter_by_toc_index(idx));
-    if by_index.is_some() {
-        return by_index;
-    }
-    let by_number = chapter
-        .chapter_number
-        .and_then(|num| doc.chapter_by_number(num));
-    if by_number.is_some() {
-        return by_number;
+        .and_then(|idx| doc.chapter_by_toc_index(idx))
+        .or_else(|| find_section_by_canonical_title(doc, &chapter.chapter_title))
+        .or_else(|| {
+            chapter
+                .chapter_number
+                .and_then(|num| doc.chapter_by_number(num))
+        });
+    if matched.is_some() {
+        return matched;
     }
     record_warning(
         warnings,
@@ -899,6 +899,19 @@ where
         ),
     );
     None
+}
+
+fn find_section_by_canonical_title<'a>(
+    doc: &'a TranscriptDocument,
+    chapter_title: &str,
+) -> Option<&'a ChapterSection> {
+    let target = normalize_for_prefix_match(chapter_title);
+    if target.is_empty() {
+        return None;
+    }
+    doc.chapters
+        .iter()
+        .find(|section| normalize_for_prefix_match(&section.entry.canonical_title) == target)
 }
 
 async fn analyze_merge_stage<F>(
@@ -1056,14 +1069,14 @@ fn resolve_audio_metadata(
     let suggested_track = suggested.track_number;
     let mut metadata = suggested.into_audio_metadata(&config.metadata_defaults, fallback_track);
 
-    metadata.track_number = resolve_track_number(
-        suggested_track,
-        config,
+    metadata.track_number = resolve_track_number(suggested_track, config, chapter, matched_section);
+    apply_metadata_fallbacks(
+        &mut metadata,
+        &config.metadata_defaults,
         transcript_doc,
         chapter,
         matched_section,
     );
-    apply_metadata_fallbacks(&mut metadata, transcript_doc, chapter);
     metadata.output_filename = resolve_output_filename(
         &metadata,
         &config.metadata_defaults,
@@ -1077,7 +1090,6 @@ fn resolve_audio_metadata(
 fn resolve_track_number(
     suggested_track: Option<u32>,
     config: &Config,
-    transcript_doc: Option<&TranscriptDocument>,
     chapter: &ChapterIdentification,
     matched_section: Option<&ChapterSection>,
 ) -> Option<u32> {
@@ -1088,8 +1100,9 @@ fn resolve_track_number(
     if config.metadata_defaults.resolved_track_offset().is_some() {
         return Some(expected);
     }
-    let derived_offset = transcript_doc.map_or(0, |doc| doc.derived_track_offset);
-    if derived_offset > 0 && suggested_track.is_some() && suggested_track == chapter.chapter_number
+    if chapter
+        .chapter_number
+        .is_some_and(|num| num != expected && suggested_track == Some(num))
     {
         return Some(expected);
     }
@@ -1098,15 +1111,13 @@ fn resolve_track_number(
 
 fn apply_metadata_fallbacks(
     metadata: &mut AudioMetadata,
+    defaults: &MetadataDefaults,
     transcript_doc: Option<&TranscriptDocument>,
     chapter: &ChapterIdentification,
+    matched_section: Option<&ChapterSection>,
 ) {
-    if metadata.title.trim().is_empty() {
-        metadata.title = chapter.chapter_title.clone();
-    }
-    if metadata.album.trim().is_empty() {
-        metadata.album = resolve_fallback_album(transcript_doc, chapter);
-    }
+    resolve_metadata_title(metadata, chapter, matched_section);
+    resolve_metadata_album(metadata, defaults, transcript_doc, chapter, matched_section);
     if metadata.album_artist.trim().is_empty() && !metadata.artist.trim().is_empty() {
         metadata.album_artist = metadata.artist.clone();
     }
@@ -1115,16 +1126,57 @@ fn apply_metadata_fallbacks(
     }
 }
 
+fn resolve_metadata_title(
+    metadata: &mut AudioMetadata,
+    chapter: &ChapterIdentification,
+    matched_section: Option<&ChapterSection>,
+) {
+    if metadata.title.trim().is_empty() {
+        metadata.title = matched_section
+            .map(|section| section.entry.canonical_title.clone())
+            .unwrap_or_else(|| chapter.chapter_title.clone());
+        return;
+    }
+    if let Some(section) = matched_section
+        && let Some(part) = section.entry.part_title.as_deref()
+    {
+        let norm_title = normalize_for_prefix_match(&metadata.title);
+        let norm_part = normalize_for_prefix_match(part);
+        if !norm_part.is_empty() && !norm_title.contains(&norm_part) {
+            metadata.title = section.entry.canonical_title.clone();
+        }
+    }
+}
+
+fn resolve_metadata_album(
+    metadata: &mut AudioMetadata,
+    defaults: &MetadataDefaults,
+    transcript_doc: Option<&TranscriptDocument>,
+    chapter: &ChapterIdentification,
+    matched_section: Option<&ChapterSection>,
+) {
+    if let Some(explicit) = non_empty_trimmed(Some(defaults.album.as_str())) {
+        metadata.album = explicit.to_owned();
+        return;
+    }
+    if let Some(full_title) = resolve_transcript_book_title(transcript_doc, matched_section) {
+        metadata.album = full_title.to_owned();
+        return;
+    }
+    if is_weak_book_title(&metadata.album) {
+        metadata.album = resolve_fallback_album(transcript_doc, chapter, &metadata.album);
+    }
+}
+
 fn resolve_fallback_album(
     transcript_doc: Option<&TranscriptDocument>,
     chapter: &ChapterIdentification,
+    current_album: &str,
 ) -> String {
-    if !chapter.book_title.trim().is_empty() {
-        return chapter.book_title.clone();
-    }
-    transcript_doc
-        .and_then(|doc| doc.book_title.as_deref())
-        .filter(|title| !title.trim().is_empty())
+    pick_strong_book_title(&chapter.book_title, current_album)
+        .or_else(|| transcript_doc.and_then(|doc| non_empty_trimmed(doc.book_title.as_deref())))
+        .or_else(|| non_empty_trimmed(Some(chapter.book_title.as_str())))
+        .or_else(|| non_empty_trimmed(Some(current_album)))
         .unwrap_or_default()
         .to_owned()
 }
@@ -1167,6 +1219,54 @@ fn format_transcript_excerpt(
     }
 }
 
+const BOOK_SUBTITLE_SEPARATORS: &[&str] = &[" - ", " – ", " — ", " ‒ ", " ― ", " − ", ": ", " | "];
+
+const TITLE_ABBREVIATIONS: &[&str] = &["prof", "phil", "arch", "teil", "band", "kap", "abs", "nr"];
+
+const WEAK_BOOK_TITLES: &[&str] = &["unbekannt", "unbekanntes buch", "unknown", "unknown book"];
+
+fn is_weak_book_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty()
+        || WEAK_BOOK_TITLES.contains(&trimmed.to_lowercase().as_str())
+        || crate::transcript::is_part_heading_line(trimmed)
+}
+
+fn pick_strong_book_title<'a>(primary: &'a str, secondary: &'a str) -> Option<&'a str> {
+    non_empty_trimmed(Some(primary))
+        .filter(|title| !is_weak_book_title(title))
+        .or_else(|| non_empty_trimmed(Some(secondary)).filter(|title| !is_weak_book_title(title)))
+}
+
+fn strip_book_subtitle(title: &str) -> &str {
+    let trimmed = trim_join_edges(title);
+    if let Some(split_idx) = find_earliest_subtitle_separator(trimmed) {
+        return trim_join_edges(&trimmed[..split_idx]);
+    }
+    if let Some(dot_idx) = find_sentence_subtitle_dot(trimmed) {
+        return trim_join_edges(&trimmed[..dot_idx]);
+    }
+    trimmed
+}
+
+fn find_earliest_subtitle_separator(text: &str) -> Option<usize> {
+    BOOK_SUBTITLE_SEPARATORS
+        .iter()
+        .filter_map(|sep| text.find(sep))
+        .filter(|&idx| !trim_join_edges(&text[..idx]).is_empty())
+        .min()
+}
+
+fn find_sentence_subtitle_dot(text: &str) -> Option<usize> {
+    let dot_idx = text.find(". ")?;
+    let before = trim_join_edges(&text[..dot_idx]);
+    let last_word = before.split_whitespace().next_back()?;
+    let valid_word = last_word.chars().count() >= 4
+        && !last_word.contains('.')
+        && !TITLE_ABBREVIATIONS.contains(&last_word.to_lowercase().as_str());
+    valid_word.then_some(dot_idx)
+}
+
 fn resolve_filename_book_title<'a>(
     metadata: &'a AudioMetadata,
     defaults: &'a MetadataDefaults,
@@ -1174,10 +1274,14 @@ fn resolve_filename_book_title<'a>(
     chapter: &'a ChapterIdentification,
     matched_section: Option<&'a ChapterSection>,
 ) -> Option<&'a str> {
-    resolve_transcript_book_title(transcript_doc, matched_section)
-        .or_else(|| non_empty_trimmed(Some(defaults.album.as_str())))
+    if let Some(explicit) = non_empty_trimmed(Some(defaults.album.as_str())) {
+        return Some(explicit);
+    }
+    let raw = resolve_transcript_book_title(transcript_doc, matched_section)
+        .or_else(|| pick_strong_book_title(&chapter.book_title, &metadata.album))
         .or_else(|| non_empty_trimmed(Some(chapter.book_title.as_str())))
-        .or_else(|| non_empty_trimmed(Some(metadata.album.as_str())))
+        .or_else(|| non_empty_trimmed(Some(metadata.album.as_str())))?;
+    non_empty_trimmed(Some(strip_book_subtitle(raw)))
 }
 
 fn resolve_filename_chapter_title<'a>(
@@ -1470,6 +1574,7 @@ mod tests {
             subtitle: None,
             annotation: None,
             book_title: Some("Der Antichrist".to_owned()),
+            part_title: None,
             track_number,
             has_bonus_section: false,
             bonus_heading: None,
@@ -1596,15 +1701,6 @@ mod tests {
             bonus_text: None,
             alternatives: Vec::new(),
         };
-        let doc = TranscriptDocument {
-            source: TranscriptSource::Inline,
-            book_title: Some("Der Antichrist".to_owned()),
-            chapters: vec![section.clone()],
-            derived_track_offset: 1,
-            effective_track_offset: 1,
-            removed_prompt_blocks: 0,
-            warnings: Vec::new(),
-        };
         let chapter = ChapterIdentification {
             book_title: "Der Antichrist".to_owned(),
             chapter_number: Some(58),
@@ -1616,28 +1712,22 @@ mod tests {
 
         let cfg = Config::default();
         assert_eq!(
-            resolve_track_number(Some(58), &cfg, Some(&doc), &chapter, Some(&section)),
+            resolve_track_number(Some(58), &cfg, &chapter, Some(&section)),
             Some(59)
         );
         assert_eq!(
-            resolve_track_number(Some(62), &cfg, Some(&doc), &chapter, Some(&section)),
+            resolve_track_number(Some(62), &cfg, &chapter, Some(&section)),
             Some(62)
         );
         assert_eq!(
-            resolve_track_number(None, &cfg, Some(&doc), &chapter, Some(&section)),
+            resolve_track_number(None, &cfg, &chapter, Some(&section)),
             Some(59)
         );
 
         let mut override_cfg = Config::default();
         override_cfg.metadata_defaults.track_offset_override = 2;
         assert_eq!(
-            resolve_track_number(
-                Some(58),
-                &override_cfg,
-                Some(&doc),
-                &chapter,
-                Some(&section)
-            ),
+            resolve_track_number(Some(58), &override_cfg, &chapter, Some(&section)),
             Some(59)
         );
     }
@@ -1733,6 +1823,7 @@ mod tests {
                 subtitle: None,
                 annotation: None,
                 book_title: book_title.map(str::to_owned),
+                part_title: None,
                 track_number: 60,
                 has_bonus_section: false,
                 bonus_heading: None,
@@ -1758,7 +1849,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_audio_metadata_builds_deterministic_filename_and_preserves_id3_album() {
+    fn resolve_audio_metadata_strips_subtitle_in_filename_and_keeps_full_album() {
         let section = make_section(
             Some("Der Antichrist - Fluch auf das Christenthum"),
             "Kapitel 59",
@@ -1787,24 +1878,128 @@ mod tests {
             output_filename: "der_antichrist_kapitel_59.mp3".to_owned(),
         };
 
-        let mut cfg = Config::default();
-        cfg.metadata_defaults.album = "Der Antichrist".to_owned();
-        let metadata =
-            resolve_audio_metadata(suggested, &cfg, Some(&doc), &chapter, Some(&section))
-                .expect("resolve metadata");
+        let cfg = Config::default();
+        let metadata = resolve_audio_metadata(
+            suggested.clone(),
+            &cfg,
+            Some(&doc),
+            &chapter,
+            Some(&section),
+        )
+        .expect("resolve metadata");
+
+        assert_eq!(metadata.output_filename, "Der Antichrist - Kapitel 59.mp3");
+        assert_eq!(
+            metadata.album,
+            "Der Antichrist - Fluch auf das Christenthum"
+        );
+
+        // Explizites metadata_defaults.album bleibt unverändert (auch mit Trennstrich).
+        let mut override_cfg = Config::default();
+        override_cfg.metadata_defaults.album = "Mein Buch - Sonderausgabe".to_owned();
+        let overridden = resolve_audio_metadata(
+            suggested,
+            &override_cfg,
+            Some(&doc),
+            &chapter,
+            Some(&section),
+        )
+        .expect("resolve overridden");
+        assert_eq!(
+            overridden.output_filename,
+            "Mein Buch - Sonderausgabe - Kapitel 59.mp3"
+        );
+        assert_eq!(overridden.album, "Mein Buch - Sonderausgabe");
+    }
+
+    #[test]
+    fn resolve_audio_metadata_handles_morgenroethe_parts_and_weak_titles() {
+        let mut section = make_section(
+            Some("Morgenröthe - Gedanken über die moralischen Vorurtheile"),
+            "Vorrede - Kapitel 1",
+            "Vorrede - Kapitel 1",
+            "Text.",
+        );
+        section.entry.chapter_number = Some(1);
+        section.entry.part_title = Some("Vorrede".to_owned());
+        section.entry.track_number = 1;
+        let doc = make_doc(
+            Some("Morgenröthe - Gedanken über die moralischen Vorurtheile"),
+            section.clone(),
+        );
+        let chapter = ChapterIdentification {
+            book_title: "Vorrede".to_owned(),
+            chapter_number: Some(1),
+            chapter_title: "Vorrede - Kapitel 1".to_owned(),
+            output_basename: "vorrede_kapitel_1".to_owned(),
+            matched_toc_index: Some(0),
+            reasoning: String::new(),
+        };
+        let suggested = crate::llm::SuggestedMetadata {
+            title: "Kapitel 1".to_owned(),
+            album: "Morgenröte".to_owned(),
+            artist: "Friedrich Nietzsche".to_owned(),
+            album_artist: "Friedrich Nietzsche".to_owned(),
+            description: String::new(),
+            track_number: Some(1),
+            output_filename: "Vorrede - Kapitel 1.mp3".to_owned(),
+        };
+        let metadata = resolve_audio_metadata(
+            suggested,
+            &Config::default(),
+            Some(&doc),
+            &chapter,
+            Some(&section),
+        )
+        .expect("morgenroethe metadata");
 
         assert_eq!(
             metadata.output_filename,
-            "Der Antichrist - Fluch auf das Christenthum - Kapitel 59.mp3"
+            "Morgenröthe - Vorrede - Kapitel 1.mp3"
         );
-        assert_eq!(metadata.album, "Der Antichrist – Fluch auf das Christentum");
+        assert_eq!(metadata.title, "Vorrede - Kapitel 1");
+        assert_eq!(
+            metadata.album,
+            "Morgenröthe - Gedanken über die moralischen Vorurtheile"
+        );
+        assert_eq!(
+            metadata.description,
+            "Morgenröthe - Gedanken über die moralischen Vorurtheile - Vorrede - Kapitel 1"
+        );
+    }
+
+    #[test]
+    fn strip_book_subtitle_handles_separators_dots_and_abbreviations() {
+        assert_eq!(
+            strip_book_subtitle("Morgenröthe - Gedanken über die moralischen Vorurtheile"),
+            "Morgenröthe"
+        );
+        assert_eq!(
+            strip_book_subtitle("Der Antichrist – Fluch auf das Christenthum"),
+            "Der Antichrist"
+        );
+        assert_eq!(
+            strip_book_subtitle("Also sprach Zarathustra: Ein Buch für Alle"),
+            "Also sprach Zarathustra"
+        );
+        assert_eq!(
+            strip_book_subtitle("Morgenröthe. Gedanken über die moralischen Vorurtheile"),
+            "Morgenröthe"
+        );
+        assert_eq!(strip_book_subtitle("Götzen-Dämmerung"), "Götzen-Dämmerung");
+        assert_eq!(
+            strip_book_subtitle("Dr. Jekyll und Mr. Hyde"),
+            "Dr. Jekyll und Mr. Hyde"
+        );
+        assert_eq!(strip_book_subtitle("Prof. Unrat"), "Prof. Unrat");
+        assert_eq!(strip_book_subtitle("St. Elmo - Ein Roman"), "St. Elmo");
     }
 
     #[test]
     fn resolve_output_filename_handles_doc_fallback_and_audio_only() {
         let defaults_empty = MetadataDefaults::default();
         let defaults_album = MetadataDefaults {
-            album: "Konfiguriertes Album".to_owned(),
+            album: "Konfiguriertes Album - Extra".to_owned(),
             ..MetadataDefaults::default()
         };
 
@@ -1830,16 +2025,27 @@ mod tests {
         assert_eq!(
             resolve_output_filename(
                 &meta,
-                &defaults_album,
+                &defaults_empty,
                 Some(&doc),
                 &chapter_empty,
                 Some(&preface)
             )
             .expect("doc fallback"),
-            "Der Antichrist - Fluch auf das Christenthum - Vorwort.mp3"
+            "Der Antichrist - Vorwort.mp3"
+        );
+        assert_eq!(
+            resolve_output_filename(
+                &meta,
+                &defaults_album,
+                Some(&doc),
+                &chapter_empty,
+                Some(&preface)
+            )
+            .expect("explicit album stays unchanged"),
+            "Konfiguriertes Album - Extra - Vorwort.mp3"
         );
 
-        // Audio-Only ohne metadata_defaults.album: nutzt chapter.book_title + metadata.title.
+        // Audio-Only ohne metadata_defaults.album: nutzt chapter.book_title (ohne Untertitel).
         let audio_chapter = ChapterIdentification {
             book_title: "Der Antichrist – Fluch".to_owned(),
             chapter_number: Some(59),
@@ -1856,14 +2062,81 @@ mod tests {
         assert_eq!(
             resolve_output_filename(&audio_meta, &defaults_empty, None, &audio_chapter, None)
                 .expect("audio-only without default"),
-            "Der Antichrist - Fluch - Kapitel 59.mp3"
+            "Der Antichrist - Kapitel 59.mp3"
         );
+    }
 
-        // Audio-Only mit explizitem metadata_defaults.album.
+    #[test]
+    fn resolve_output_filename_prefers_album_over_weak_chapter_book_title() {
+        let defaults_empty = MetadataDefaults::default();
+        let weak_chapter = ChapterIdentification {
+            book_title: "Vorrede".to_owned(),
+            chapter_number: Some(1),
+            chapter_title: "Vorrede - Kapitel 1".to_owned(),
+            output_basename: "vorrede_1".to_owned(),
+            matched_toc_index: None,
+            reasoning: String::new(),
+        };
+        let weak_meta = AudioMetadata {
+            title: "Vorrede - Kapitel 1".to_owned(),
+            album: "Morgenröthe - Gedanken".to_owned(),
+            ..AudioMetadata::default()
+        };
         assert_eq!(
-            resolve_output_filename(&audio_meta, &defaults_album, None, &audio_chapter, None)
-                .expect("audio-only with default album"),
-            "Konfiguriertes Album - Kapitel 59.mp3"
+            resolve_output_filename(&weak_meta, &defaults_empty, None, &weak_chapter, None)
+                .expect("weak book title fallback"),
+            "Morgenröthe - Vorrede - Kapitel 1.mp3"
+        );
+    }
+
+    #[test]
+    fn match_section_and_track_number_disambiguate_multipart_chapters() {
+        let mut vorrede = make_section(
+            Some("Morgenröthe - Gedanken über die moralischen Vorurtheile"),
+            "Vorrede - Kapitel 1",
+            "Vorrede - Kapitel 1",
+            "V.",
+        );
+        vorrede.entry.toc_index = 0;
+        vorrede.entry.chapter_number = Some(1);
+        vorrede.entry.part_title = Some("Vorrede".to_owned());
+        vorrede.entry.track_number = 1;
+
+        let mut buch1 = make_section(
+            Some("Morgenröthe - Gedanken über die moralischen Vorurtheile"),
+            "Buch 1 - Kapitel 1",
+            "Buch 1 - Kapitel 1",
+            "B1.",
+        );
+        buch1.entry.toc_index = 1;
+        buch1.entry.chapter_number = Some(1);
+        buch1.entry.part_title = Some("Buch 1".to_owned());
+        buch1.entry.track_number = 6;
+
+        let doc = TranscriptDocument {
+            source: TranscriptSource::Inline,
+            book_title: Some("Morgenröthe - Gedanken über die moralischen Vorurtheile".to_owned()),
+            chapters: vec![vorrede, buch1.clone()],
+            derived_track_offset: 0,
+            effective_track_offset: 0,
+            removed_prompt_blocks: 0,
+            warnings: Vec::new(),
+        };
+        let chapter = ChapterIdentification {
+            book_title: "Morgenröthe".to_owned(),
+            chapter_number: Some(1),
+            chapter_title: "Buch 1 – Kapitel 1".to_owned(),
+            output_basename: "Morgenröthe - Buch 1 - Kapitel 1".to_owned(),
+            matched_toc_index: None,
+            reasoning: String::new(),
+        };
+        let mut warnings = Vec::new();
+        let matched = match_transcript_section(Some(&doc), &chapter, &mut warnings, &mut |_| {})
+            .expect("must match Buch 1");
+        assert_eq!(matched.entry.toc_index, 1);
+        assert_eq!(
+            resolve_track_number(Some(1), &Config::default(), &chapter, Some(&buch1)),
+            Some(6)
         );
     }
 

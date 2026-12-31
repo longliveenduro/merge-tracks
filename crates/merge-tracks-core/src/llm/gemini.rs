@@ -54,10 +54,12 @@ const USER_AGENT: &str = concat!("merge-tracks/", env!("CARGO_PKG_VERSION"));
 
 const STEP_A_SYSTEM_INSTRUCTION: &str = "\
 Du analysierst den ersten Audio-Track eines Hörbuch-Kapitels zusammen mit einem \
-kompakten Inhaltsverzeichnis. Bestimme Buchtitel, Kapitelnummer (falls vorhanden), \
-Kapiteltitel, einen passenden Ausgabedateinamen ohne Dateiendung (`output_basename`) \
-im Format '<Buchtitel> - <Kapiteltitel>' (Leerzeichen, normaler ASCII-Bindestrich '-', \
-Original-Groß-/Kleinschreibung, kein snake_case) und den nullbasierten \
+kompakten Inhaltsverzeichnis. Bestimme Buchtitel (`book_title`, niemals ein Buchteil wie \
+'Vorrede' oder 'Buch 1'), Kapitelnummer (falls vorhanden), Kapiteltitel (`chapter_title`, \
+inkl. ggf. Buchteil wie 'Vorrede - Kapitel 1' oder 'Buch 1 - Kapitel 5'), einen passenden \
+Ausgabedateinamen ohne Dateiendung (`output_basename`) im Format \
+'<Haupt-Buchtitel> - <Kapiteltitel>' ohne Buch-Untertitel (Leerzeichen, normaler \
+ASCII-Bindestrich '-', Original-Groß-/Kleinschreibung, kein snake_case) und den nullbasierten \
 `matched_toc_index` aus dem Inhaltsverzeichnis (oder null, falls kein Eintrag passt). \
 Wenn im Prompt ein 'Buchtitel laut Transcript' angegeben ist, übernimm dessen Schreibweise exakt. \
 Antworte ausschließlich im geforderten JSON-Schema.";
@@ -72,8 +74,13 @@ inklusive der bereits vorhandenen Stille; ergänzt wird nur der fehlende Rest. V
 der Pausen-Richtlinien. Nur wo eine Stelle deutlich nachklingen soll (z. B. nach einer Folge \
 rhetorischer Fragen), wähle den Wert „Vor Bonus-Abschnitt“. \
 Übernimm bei Buchtitel und Kapiteltitel die exakte Schreibweise aus dem Transcript, sofern vorhanden. \
-Formatiere `metadata.output_filename` im Format '<Buchtitel> - <Kapiteltitel>.mp3' mit normalem \
-ASCII-Bindestrich '-', Leerzeichen und Original-Groß-/Kleinschreibung (kein snake_case). \
+Setze `metadata.album` auf den vollständigen Buchtitel inkl. Untertitel in Transcript-Schreibweise \
+(z. B. 'Morgenröthe - Gedanken über die moralischen Vorurtheile'), `metadata.title` auf den \
+Kapiteltitel inkl. ggf. Buchteil (z. B. 'Vorrede - Kapitel 1') und `metadata.description` mit dem \
+vollständigen Buchtitel inkl. Untertitel in exakter Transcript-Schreibweise. \
+Formatiere `metadata.output_filename` im Format '<Haupt-Buchtitel> - <Kapiteltitel>.mp3' ohne \
+Buch-Untertitel mit normalem ASCII-Bindestrich '-', Leerzeichen und Original-Groß-/Kleinschreibung \
+(z. B. 'Morgenröthe - Vorrede - Kapitel 1.mp3', kein snake_case). \
 Antworte ausschließlich im geforderten JSON-Schema.";
 
 /// Laufzeitkonfiguration für [`GeminiAnalyzer`].
@@ -1179,10 +1186,10 @@ pub fn chapter_identification_response_schema() -> Value {
     json!({
         "type": "OBJECT",
         "properties": {
-            "book_title": { "type": "STRING", "description": "Name des Buches (exakte Schreibweise aus dem Transcript, sofern angegeben)." },
+            "book_title": { "type": "STRING", "description": "Name des Buches inkl. ggf. Untertitel (exakte Schreibweise aus dem Transcript; niemals ein Buchteil wie 'Vorrede' oder 'Buch 1')." },
             "chapter_number": { "type": "INTEGER", "nullable": true, "description": "Kapitelnummer, falls erkennbar." },
-            "chapter_title": { "type": "STRING", "description": "Name bzw. Überschrift des Kapitels." },
-            "output_basename": { "type": "STRING", "description": "Zieldateiname ohne .mp3-Endung im Format '<Buchtitel> - <Kapiteltitel>' mit Leerzeichen und ASCII-Bindestrich '-' (kein snake_case)." },
+            "chapter_title": { "type": "STRING", "description": "Name bzw. Überschrift des Kapitels inkl. ggf. Buchteil (z. B. 'Vorrede - Kapitel 1')." },
+            "output_basename": { "type": "STRING", "description": "Zieldateiname ohne .mp3-Endung im Format '<Haupt-Buchtitel> - <Kapiteltitel>' ohne Buch-Untertitel mit Leerzeichen und ASCII-Bindestrich '-' (kein snake_case)." },
             "matched_toc_index": { "type": "INTEGER", "nullable": true, "description": "Nullbasierter Index im Inhaltsverzeichnis." },
             "reasoning": { "type": "STRING", "description": "Kurze Begründung der Zuordnung." }
         },
@@ -1265,15 +1272,15 @@ fn suggested_metadata_schema() -> Value {
     json!({
         "type": "OBJECT",
         "properties": {
-            "title": { "type": "STRING" },
-            "album": { "type": "STRING" },
+            "title": { "type": "STRING", "description": "Kapiteltitel inkl. ggf. Buchteil (z. B. 'Vorrede - Kapitel 1')." },
+            "album": { "type": "STRING", "description": "Vollständiger Buchtitel inkl. Untertitel in exakter Transcript-Schreibweise." },
             "artist": { "type": "STRING" },
             "album_artist": { "type": "STRING" },
-            "description": { "type": "STRING" },
+            "description": { "type": "STRING", "description": "Ausführliche Beschreibung mit vollständigem Buchtitel inkl. Untertitel in exakter Transcript-Schreibweise." },
             "track_number": { "type": "INTEGER", "nullable": true },
             "output_filename": {
                 "type": "STRING",
-                "description": "Zieldateiname im Format '<Buchtitel> - <Kapiteltitel>.mp3' mit Leerzeichen und ASCII-Bindestrich '-' (kein snake_case)."
+                "description": "Zieldateiname im Format '<Haupt-Buchtitel> - <Kapiteltitel>.mp3' ohne Buch-Untertitel mit Leerzeichen und ASCII-Bindestrich '-' (kein snake_case)."
             }
         },
         "required": ["title", "album", "artist", "album_artist", "description", "output_filename"]
@@ -1388,6 +1395,7 @@ mod tests {
             subtitle: None,
             annotation: None,
             book_title: book_title.map(str::to_owned),
+            part_title: None,
             track_number: toc_index as u32 + 1,
             has_bonus_section: false,
             bonus_heading: None,
@@ -1436,7 +1444,8 @@ mod tests {
         let step_a_desc = step_a["properties"]["output_basename"]["description"]
             .as_str()
             .expect("output_basename description");
-        assert!(step_a_desc.contains("<Buchtitel> - <Kapiteltitel>"));
+        assert!(step_a_desc.contains("<Haupt-Buchtitel> - <Kapiteltitel>"));
+        assert!(step_a_desc.contains("ohne Buch-Untertitel"));
         assert!(step_a_desc.contains("snake_case"));
 
         let step_b = merge_suggestion_response_schema();
@@ -1444,7 +1453,8 @@ mod tests {
             step_b["properties"]["metadata"]["properties"]["output_filename"]["description"]
                 .as_str()
                 .expect("output_filename description");
-        assert!(step_b_desc.contains("<Buchtitel> - <Kapiteltitel>.mp3"));
+        assert!(step_b_desc.contains("<Haupt-Buchtitel> - <Kapiteltitel>.mp3"));
+        assert!(step_b_desc.contains("ohne Buch-Untertitel"));
         assert!(step_b_desc.contains("snake_case"));
     }
 }
