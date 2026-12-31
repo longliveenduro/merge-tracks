@@ -28,6 +28,11 @@ jobs:
       - name: Repository auschecken
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Cargo.toml, Cargo.lock und AppStream-Metadaten auf Tag-Version synchronisieren
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: ./scripts/sync-release-version.sh "${RELEASE_TAG}"
+
       - name: Versionskonsistenz zwischen Tag, Cargo.toml und Metainfo prüfen
         id: version
         env:
@@ -65,6 +70,8 @@ jobs:
     steps:
       - name: Repository auschecken
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Rust-Toolchain einrichten
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -85,10 +92,31 @@ jobs:
           tool: cargo-deb
           fallback: none
 
+      - name: Version & Metadaten auf Tag synchronisieren und prüfen
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          ./scripts/sync-release-version.sh "${RELEASE_TAG}"
+          ./scripts/verify-release-version.sh "${RELEASE_TAG}"
+          desktop-file-validate data/io.github.longliveenduro.mergetracks.desktop
+          appstreamcli validate --pedantic --strict --no-net data/io.github.longliveenduro.mergetracks.metainfo.xml
+
       - name: Release-Binaries bauen und .deb-Paket erzeugen
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-version.outputs.version }}
         run: |
           rm -rf target/debian
           cargo build --release --locked -p merge-tracks-cli -p merge-tracks-gui
+          CLI_VERSION="$(./target/release/merge-tracks --version)"
+          if [[ "${CLI_VERSION}" != "merge-tracks ${EXPECTED_VERSION}" ]]; then
+            echo "Fehler: CLI-Version '${CLI_VERSION}' entspricht nicht 'merge-tracks ${EXPECTED_VERSION}'." >&2
+            exit 1
+          fi
+          GUI_VERSION="$(DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/merge-tracks-no-dbus" ./target/release/merge-tracks-gui --version)"
+          if [[ "${GUI_VERSION}" != "merge-tracks-gui ${EXPECTED_VERSION}" ]]; then
+            echo "Fehler: GUI-Version '${GUI_VERSION}' entspricht nicht 'merge-tracks-gui ${EXPECTED_VERSION}'." >&2
+            exit 1
+          fi
           cargo deb -p merge-tracks-gui --no-build
 
       - name: .deb-Paket prüfen und SHA256-Prüfsumme erzeugen
@@ -130,6 +158,12 @@ jobs:
           subject-path: ${{ steps.package.outputs.deb_file }}
           push-to-registry: false
 
+      - name: Aktualisierte Cargo.toml, Cargo.lock und Metadaten nach Git pushen
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ needs.verify-version.outputs.version }}
+        run: ./scripts/push-release-version.sh "${RELEASE_TAG}" "${RELEASE_VERSION}"
+
       - name: GitHub Release erstellen und Assets hochladen
         env:
           GH_TOKEN: ${{ github.token }}
@@ -158,14 +192,26 @@ jobs:
           fi
 
           if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "Release '${RELEASE_TAG}' existiert bereits – aktualisiere Assets."
+            echo "Release '${RELEASE_TAG}' existiert bereits – aktualisiere Assets und Release-Notes."
             gh release upload "${RELEASE_TAG}" "${DEB_FILE}" "${SHA_FILE}" \
               --repo "${GITHUB_REPOSITORY}" \
               --clobber
+            NOTES_TMP_DIR="$(mktemp -d)"
+            trap 'rm -rf "${NOTES_TMP_DIR}"' EXIT
+            gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json body -q '.body' > "${NOTES_TMP_DIR}/existing.md"
+            printf '%s\n' "${INSTALL_NOTES}" > "${NOTES_TMP_DIR}/install.md"
+            ./scripts/merge-release-notes.sh \
+              --existing-file "${NOTES_TMP_DIR}/existing.md" \
+              --install-notes-file "${NOTES_TMP_DIR}/install.md" \
+              --output-file "${NOTES_TMP_DIR}/merged.md"
+            EDIT_ARGS=(--repo "${GITHUB_REPOSITORY}" --notes-file "${NOTES_TMP_DIR}/merged.md")
             IS_DRAFT="$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft -q '.isDraft')"
             if [[ "${IS_DRAFT}" == "true" ]]; then
-              gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false
+              EDIT_ARGS+=(--draft=false)
             fi
+            gh release edit "${RELEASE_TAG}" "${EDIT_ARGS[@]}"
+            rm -rf "${NOTES_TMP_DIR}"
+            trap - EXIT
           else
             EXTRA_ARGS=()
             if [[ "${IS_PRERELEASE}" == "true" ]]; then

@@ -104,36 +104,32 @@ Installiert beide Binaries, `.desktop`-Datei (mit absolutem `Exec`-Pfad), SVG-Ic
 
 ## 6. Automatisierter GitHub-Release-Prozess
 
-Der Workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml) erstellt beim Push eines Versions-Tags automatisch ein GitHub Release inklusive `.deb`-Paket, `.sha256`-Prüfsumme und GitHub Build-Provenance-Attestation (SLSA).
+Der Workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml) erstellt bzw. ergänzt beim Push eines Versions-Tags automatisch ein GitHub Release inklusive `.deb`-Paket, `.sha256`-Prüfsumme und GitHub Build-Provenance-Attestation (SLSA). Dabei synchronisiert er `Cargo.toml`, `Cargo.lock` und `data/io.github.longliveenduro.mergetracks.metainfo.xml` automatisch auf die Tag-Version und committet die Aktualisierung zurück nach `main`.
 
-- **Unterstützte Tags:** Sowohl `v*`-Tags (z. B. `v0.2.0`, `v0.2.0-rc.1`) als auch SemVer-Tags ohne führendes `v` (z. B. `0.2.0`, `0.2.0-rc.1`). Pre-Release-Tags (mit `-`, z. B. `-alpha.1`, `-rc.1`) werden automatisch als GitHub Pre-Release (`--prerelease`) veröffentlicht.
-- **Kein Draft-Umweg:** Nach bestandenen Prüfungen wird das Release direkt veröffentlicht; ein erneuter Workflow-Lauf auf demselben Tag aktualisiert die Assets idempotent (`--clobber`).
+- **Unterstützte Tags:** Sowohl `v*`-Tags (z. B. `v0.2.2`, `v0.3.0-rc.1`) als auch SemVer-Tags ohne führendes `v` (z. B. `0.2.2`, `0.3.0-rc.1`). Pre-Release-Tags (mit `-`, z. B. `-alpha.1`, `-rc.1`) werden automatisch als GitHub Pre-Release (`--prerelease`) bzw. in AppStream mit `type="development"` markiert.
+- **Kein Draft-Umweg:** Nach bestandenen Prüfungen wird das Release direkt veröffentlicht; ein erneuter Workflow-Lauf auf demselben Tag aktualisiert Assets (`--clobber`) und Installationshinweise (`merge-release-notes.sh`) idempotent, ohne bestehende `## What's Changed`-Notes zu überschreiben.
 
-### Checkliste vor dem Release
+### Standardweg: GitHub „Draft a new release“ (empfohlen)
+
+1. Auf GitHub unter **Releases → Draft a new release** ein neues SemVer-Tag (z. B. `v0.2.2`) auf `main` anlegen, optional Release Notes generieren (**Generate release notes**) und auf **Publish release** klicken.
+2. Der Release-Workflow aktualisiert `Cargo.toml`, `Cargo.lock` und `data/io.github.longliveenduro.mergetracks.metainfo.xml` automatisch per [`scripts/sync-release-version.sh`](../scripts/sync-release-version.sh), validiert alles, baut und attestiert das `.deb`-Paket mit der neuen Version, pusht den Versions-Commit nach `main` (und zieht das Tag nach, sofern es auf dem aktuellen `main`-Commit lag) und ergänzt im bestehenden Release die Assets sowie die Installations-, SHA256- und Attestation-Hinweise.
+
+*(Alternativ löst auch `git tag -a v0.2.2 -m "Release v0.2.2" && git push origin v0.2.2` denselben Ablauf aus.)*
+
+### Optionaler manueller Vorab-Weg (für handgeschriebene AppStream-Changelogs)
+
+Wenn vor dem Taggen ein eigener DE/EN-`<release>`-Eintrag in der AppStream-Metainfo gepflegt werden soll:
 
 1. `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml) auf die neue SemVer-Version erhöhen (alle Workspace-Member erben `version.workspace = true`).
 2. `Cargo.lock` aktualisieren (z. B. `cargo check --workspace`).
-3. Neuen `<release version="0.2.0" date="YYYY-MM-DD">`-Eintrag als **obersten** (neuesten) Eintrag in [`data/io.github.longliveenduro.mergetracks.metainfo.xml`](../data/io.github.longliveenduro.mergetracks.metainfo.xml) ergänzen.
-4. Änderungen per Pull Request nach `main` mergen.
-5. Versionskonsistenz vor dem Taggen lokal prüfen:
-
-```bash
-./scripts/verify-release-version.sh v0.2.0
-```
-
-6. Annotiertes Tag auf `main` setzen und pushen:
-
-```bash
-git checkout main && git pull --ff-only origin main
-git tag -a v0.2.0 -m "Release v0.2.0"
-git push origin v0.2.0
-```
+3. Neuen `<release version="0.2.2" date="YYYY-MM-DD">`-Eintrag als **obersten** (neuesten) Eintrag in [`data/io.github.longliveenduro.mergetracks.metainfo.xml`](../data/io.github.longliveenduro.mergetracks.metainfo.xml) ergänzen (ein bereits vorhandener oberster Eintrag mit derselben Version bleibt beim automatischen Lauf unverändert erhalten).
+4. Änderungen per Pull Request nach `main` mergen, lokal mit `./scripts/verify-release-version.sh v0.2.2` prüfen und anschließend Tag setzen und pushen.
 
 ### Pipeline-Stufen (`release.yml`)
 
-1. **`verify-version`:** Prüft Tag-Format, Konsistenz zwischen Tag, `Cargo.toml` (Workspace & Member) und dem neuesten `<release>`-Eintrag in der AppStream-Metainfo via `./scripts/verify-release-version.sh` sowie `desktop-file-validate` und `appstreamcli validate --pedantic --strict --no-net`.
+1. **`verify-version`:** Synchronisiert `Cargo.toml`, `Cargo.lock` und AppStream-Metainfo via `./scripts/sync-release-version.sh` auf die Tag-Version (schreibgeschützt, kein Git-Push), prüft Tag-Format und Konsistenz via `./scripts/verify-release-version.sh` sowie `desktop-file-validate` und `appstreamcli validate --pedantic --strict --no-net`.
 2. **`ci`:** Ruft [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) via `workflow_call` auf und führt die vollständigen Qualitäts-Gates aus (`fmt`, `clippy`, `test`, `gui`, `complexity` / `lizard CCN <= 8`; `coverage` und doppeltes `packaging` werden übersprungen).
-3. **`release`:** Arbeitet mit minimalen Job-Berechtigungen (`contents: write`, `id-token: write`, `attestations: write`; Top-Level bleibt `contents: read`). Baut die Release-Binaries mit `cargo build --release --locked`, erzeugt das `.deb`-Paket via `cargo-deb`, prüft es inklusive Version und Dateibaum (`./scripts/verify-deb.sh --expected-version`), erzeugt die `.sha256`-Datei (mit Basisnamen für direktes `sha256sum -c`), signiert die `.deb`-Datei direkt vor dem Release-Upload per SHA-gepinntem `actions/attest` (`v4.x`, `push-to-registry: false`) als SLSA Build-Provenance-Attestation und veröffentlicht beide Assets mit Installationshinweis, `gh attestation verify`-Befehl, Link zur Attestation und automatisch generierten Release Notes (`--generate-notes`).
+3. **`release`:** Arbeitet mit minimalen Job-Berechtigungen (`contents: write`, `id-token: write`, `attestations: write`; Top-Level bleibt `contents: read`). Synchronisiert und validiert die Versionsdateien nach dem Laden des `rust-cache`, baut die Release-Binaries mit `cargo build --release --locked` (inkl. `--version`-Smoke-Check für CLI und headless GUI), erzeugt das `.deb`-Paket via `cargo-deb`, prüft es inklusive Version und Dateibaum (`./scripts/verify-deb.sh --expected-version`), erzeugt die `.sha256`-Datei (mit Basisnamen für direktes `sha256sum -c`), signiert die `.deb`-Datei per SHA-gepinntem `actions/attest` (`v4.x`, `push-to-registry: false`) als SLSA Build-Provenance-Attestation, pusht den Versions-Commit per `./scripts/push-release-version.sh` zurück nach `main` (inkl. Nachziehen des Tags bzw. Worktree-Fallback mit `--if-newer`, falls `main` weitergelaufen ist) und veröffentlicht bzw. ergänzt das GitHub Release (inkl. idempotenter Zusammenführung der Release Notes via `./scripts/merge-release-notes.sh`).
 
 > **Supply-Chain-Härtung der Workflows & Repository-Schutz:** Alle externen GitHub Actions in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) und [`.github/workflows/release.yml`](../.github/workflows/release.yml) sind auf unveränderliche 40-stellige Commit-SHAs mit Versionskommentar gepinnt (`dtolnay/rust-toolchain` mit explizitem `toolchain: stable`, `taiki-e/install-action` mit `fallback: none`). Dies wird sowohl automatisiert im CI durch `./scripts/test-release-scripts.sh` als auch serverseitig über die GitHub-Repository-Einstellung `sha_pinning_required` erzwungen (der lokale Reusable-Workflow-Aufruf `./.github/workflows/ci.yml` ist davon ausgenommen). [`.github/dependabot.yml`](../.github/dependabot.yml) erstellt wöchentlich gruppierte Update-PRs mit Cooldown für `github-actions` und `cargo`; zusätzlich sind auf GitHub **Dependabot Vulnerability Alerts** sowie **Dependabot Automated Security Updates** aktiviert.
 

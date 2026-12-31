@@ -5,6 +5,9 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 APP_ID="io.github.longliveenduro.mergetracks"
 VERIFY_VERSION="${SCRIPT_DIR}/verify-release-version.sh"
+SYNC_VERSION="${SCRIPT_DIR}/sync-release-version.sh"
+MERGE_NOTES="${SCRIPT_DIR}/merge-release-notes.sh"
+PUSH_VERSION="${SCRIPT_DIR}/push-release-version.sh"
 VERIFY_DEB="${SCRIPT_DIR}/verify-deb.sh"
 
 TMP_DIR="$(mktemp -d)"
@@ -270,70 +273,116 @@ if release_perms != expected_release_perms:
         f"gefunden: {release_perms!r}"
     )
 
-# 3. Steps im release-Job parsen
-steps: list[dict[str, object]] = []
-in_steps = False
-raw_steps: list[list[str]] = []
-for line in jobs["release"]:
-    stripped = line.strip()
-    ind = indent_of(line) if stripped else 999
-    if stripped and ind == 4:
-        in_steps = stripped == "steps:"
-        continue
-    if in_steps:
-        if stripped.startswith("- ") and ind == 6:
-            raw_steps.append(["        " + line[8:]])
-        elif raw_steps:
-            raw_steps[-1].append(line)
-
-for raw in raw_steps:
-    step: dict[str, object] = {"env": {}, "with": {}, "run": ""}
-    section: str | None = None
-    run_lines: list[str] = []
-    for line in raw:
+def parse_job_steps(job_lines: list[str]) -> list[dict[str, object]]:
+    steps: list[dict[str, object]] = []
+    in_steps = False
+    raw_steps: list[list[str]] = []
+    for line in job_lines:
         stripped = line.strip()
-        if not stripped:
-            if section == "run":
-                run_lines.append("")
+        ind = indent_of(line) if stripped else 999
+        if stripped and ind == 4:
+            in_steps = stripped == "steps:"
             continue
-        ind = indent_of(line)
-        if section == "run":
-            if ind > 8:
-                run_lines.append(line)
-                continue
-            step["run"] = "\n".join(run_lines)
-            section = None
-        if ind == 8:
-            kv = parse_kv(line)
-            if not kv:
-                continue
-            k, v = kv
-            if k in ("env", "with"):
-                section = k
-            elif k == "run":
-                if v in ("|", "|-", ">", ">-"):
-                    section = "run"
-                    run_lines = []
-                else:
-                    step["run"] = v
-                    section = None
-            else:
-                step[k] = v
-                section = None
-        elif ind == 10 and section in ("env", "with"):
-            kv = parse_kv(line)
-            if kv:
-                mapping = step[section]
-                assert isinstance(mapping, dict)
-                mapping[kv[0]] = kv[1]
-    if section == "run":
-        step["run"] = "\n".join(run_lines)
-    steps.append(step)
+        if in_steps:
+            if stripped.startswith("- ") and ind == 6:
+                raw_steps.append(["        " + line[8:]])
+            elif raw_steps:
+                raw_steps[-1].append(line)
 
+    for raw in raw_steps:
+        step: dict[str, object] = {"env": {}, "with": {}, "run": ""}
+        section: str | None = None
+        run_lines: list[str] = []
+        for line in raw:
+            stripped = line.strip()
+            if not stripped:
+                if section == "run":
+                    run_lines.append("")
+                continue
+            ind = indent_of(line)
+            if section == "run":
+                if ind > 8:
+                    run_lines.append(line)
+                    continue
+                step["run"] = "\n".join(run_lines)
+                section = None
+            if ind == 8:
+                kv = parse_kv(line)
+                if not kv:
+                    continue
+                k, v = kv
+                if k in ("env", "with"):
+                    section = k
+                elif k == "run":
+                    if v in ("|", "|-", ">", ">-"):
+                        section = "run"
+                        run_lines = []
+                    else:
+                        step["run"] = v
+                        section = None
+                else:
+                    step[k] = v
+                    section = None
+            elif ind == 10 and section in ("env", "with"):
+                kv = parse_kv(line)
+                if kv:
+                    mapping = step[section]
+                    assert isinstance(mapping, dict)
+                    mapping[kv[0]] = kv[1]
+        if section == "run":
+            step["run"] = "\n".join(run_lines)
+        steps.append(step)
+    return steps
+
+# 3. Steps im verify-version-Job prüfen
+verify_steps = parse_job_steps(jobs["verify-version"])
+v_sync_idx = next(
+    (i for i, s in enumerate(verify_steps) if "./scripts/sync-release-version.sh" in str(s.get("run", ""))),
+    None,
+)
+v_verify_idx = next(
+    (i for i, s in enumerate(verify_steps) if "./scripts/verify-release-version.sh" in str(s.get("run", ""))),
+    None,
+)
+if v_sync_idx is None:
+    fail("Job 'verify-version' muss ./scripts/sync-release-version.sh aufrufen")
+if v_verify_idx is None:
+    fail("Job 'verify-version' muss ./scripts/verify-release-version.sh aufrufen")
+if not (v_sync_idx < v_verify_idx):
+    fail(
+        f"Job 'verify-version': sync-release-version.sh ({v_sync_idx}) muss vor "
+        f"verify-release-version.sh ({v_verify_idx}) laufen"
+    )
+
+# 4. Steps im release-Job prüfen
+steps = parse_job_steps(jobs["release"])
+
+checkout_step = next(
+    (s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")),
+    None,
+)
+if checkout_step is None:
+    fail("Job 'release' enthält keinen actions/checkout-Step")
+checkout_with = checkout_step["with"]
+assert isinstance(checkout_with, dict)
+if checkout_with.get("fetch-depth") != "0":
+    fail(
+        "Job 'release': actions/checkout benötigt 'with: fetch-depth: 0', "
+        f"gefunden: {checkout_with.get('fetch-depth')!r}"
+    )
+
+r_sync_idx = next(
+    (i for i, s in enumerate(steps) if "./scripts/sync-release-version.sh" in str(s.get("run", ""))),
+    None,
+)
 package_idx = next((i for i, s in enumerate(steps) if s.get("id") == "package"), None)
 attest_uses_re = re.compile(r"^actions/attest@[0-9a-f]{40}\s+#\s+\S+")
 attest_idx = next(
     (i for i, s in enumerate(steps) if attest_uses_re.match(str(s.get("uses", "")))),
+    None,
+)
+push_idx = next(
+    (i for i, s in enumerate(steps) if "./scripts/push-release-version.sh" in str(s.get("run", ""))),
     None,
 )
 release_idx = next(
@@ -341,16 +390,20 @@ release_idx = next(
     None,
 )
 
+if r_sync_idx is None:
+    fail("Job 'release' muss ./scripts/sync-release-version.sh aufrufen")
 if package_idx is None:
     fail("Step mit id: package im release-Job nicht gefunden")
 if attest_idx is None:
     fail("Step mit SHA-gepinntem actions/attest@<40-hex-sha> # <version> im release-Job nicht gefunden")
+if push_idx is None:
+    fail("Job 'release' muss ./scripts/push-release-version.sh aufrufen")
 if release_idx is None:
     fail("Step mit 'gh release create' im release-Job nicht gefunden")
-if not (package_idx < attest_idx < release_idx):
+if not (r_sync_idx < package_idx < attest_idx < push_idx < release_idx):
     fail(
-        f"Falsche Step-Reihenfolge: package={package_idx}, attest={attest_idx}, "
-        f"release={release_idx} (erwartet: package < attest < release)"
+        f"Falsche Step-Reihenfolge: sync={r_sync_idx}, package={package_idx}, attest={attest_idx}, "
+        f"push={push_idx}, release={release_idx} (erwartet: sync < package < attest < push < release)"
     )
 
 attest_step = steps[attest_idx]
@@ -374,8 +427,10 @@ release_run = str(release_step["run"])
 expected_verify = "gh attestation verify ${DEB_NAME} -R ${GITHUB_REPOSITORY}"
 if expected_verify not in release_run:
     fail(f"Release Notes enthalten nicht '{expected_verify}'")
+if "./scripts/merge-release-notes.sh" not in release_run:
+    fail("Release-Step muss ./scripts/merge-release-notes.sh für bestehende Releases aufrufen")
 
-# 4. Keine direkte ${{ ... }}-Interpolation in run:-Blöcken der gesamten Datei
+# 5. Keine direkte ${{ ... }}-Interpolation in run:-Blöcken der gesamten Datei
 in_run_block = False
 run_indent = 0
 for lineno, line in enumerate(lines, start=1):
@@ -397,7 +452,7 @@ for lineno, line in enumerate(lines, start=1):
         elif "${{" in after:
             fail(f"Direkte '${{{{ ... }}}}'-Interpolation in run:-Zeile {lineno}: {line}")
 
-print("release.yml Prüfungen OK (Permissions, actions/attest@<sha>, Reihenfolge, Release Notes, env-Isolation).")
+print("release.yml Prüfungen OK (Permissions, Sync/Push/Merge, actions/attest@<sha>, Reihenfolge, Release Notes, env-Isolation).")
 PY
 }
 assert_ok "release.yml Sicherheits- und Attestation-Checks" check_release_workflow
@@ -795,6 +850,338 @@ print("dependabot.yml Prüfungen OK (version: 2, github-actions & cargo, weekly,
 PY
 }
 assert_ok "Dependabot-Konfiguration (.github/dependabot.yml)" check_dependabot_config
+
+echo ""
+echo "=== 8. Fixture-Tests für sync-release-version.sh ==="
+make_sync_fixture() {
+    local dir="$1"
+    local ws_version="$2"
+    local member_version_line="$3"
+    local lock_ws_version="$4"
+    local releases_xml="$5"
+
+    mkdir -p "${dir}/crates/demo" "${dir}/data"
+    cat > "${dir}/Cargo.toml" <<EOF
+[workspace]
+members = ["crates/demo"]
+
+[workspace.package]
+version = "${ws_version}"
+repository = "https://github.com/longliveenduro/merge-tracks"
+EOF
+    cat > "${dir}/crates/demo/Cargo.toml" <<EOF
+[package]
+name = "demo"
+${member_version_line}
+EOF
+    cat > "${dir}/Cargo.lock" <<EOF
+# This file is automatically @generated by Cargo.
+version = 4
+
+[[package]]
+name = "demo"
+version = "${lock_ws_version}"
+dependencies = [
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "demo-consumer"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "demo ${lock_ws_version}",
+]
+
+[[package]]
+name = "windows-link"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "deadbeef"
+EOF
+    cat > "${dir}/data/${APP_ID}.metainfo.xml" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>${APP_ID}</id>
+  ${releases_xml}
+</component>
+EOF
+}
+
+SYNC_BASE_RELEASES='<releases>
+    <release version="0.2.1" date="2026-12-28">
+      <description>
+        <p>Previous release.</p>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-12-26"/>
+  </releases>'
+
+SFIX_FULL="${TMP_DIR}/sfix-full"
+make_sync_fixture "${SFIX_FULL}" "0.2.1" "version.workspace = true" "0.2.1" "${SYNC_BASE_RELEASES}"
+SOUT_FULL="${TMP_DIR}/sout-full.txt"
+assert_ok "sync v0.2.2 (vollständig)" "${SYNC_VERSION}" "v0.2.2" --repo-root "${SFIX_FULL}" --date "2026-12-31" --github-output "${SOUT_FULL}"
+assert_github_output "github-output für sync v0.2.2" "${SOUT_FULL}" $'version=0.2.2\ndebian_upstream_version=0.2.2\nis_prerelease=false\nchanged=true'
+assert_ok "verify nach sync v0.2.2" "${VERIFY_VERSION}" "v0.2.2" --repo-root "${SFIX_FULL}"
+
+check_sync_lock_integrity() {
+    python3 - "${SFIX_FULL}/Cargo.lock" <<'PY'
+import pathlib, sys, tomllib
+data = tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+by_name = {p["name"]: p for p in data["package"]}
+assert by_name["demo"]["version"] == "0.2.2", by_name["demo"]
+assert by_name["windows-link"]["version"] == "0.2.1", by_name["windows-link"]
+assert "demo 0.2.2" in by_name["demo-consumer"]["dependencies"], by_name["demo-consumer"]
+assert "windows-link 0.2.1" in by_name["demo"]["dependencies"], by_name["demo"]
+PY
+}
+assert_ok "Cargo.lock aktualisiert nur Workspace-Crates (externe 0.2.1 bleibt)" check_sync_lock_integrity
+
+SNAP_BEFORE="${TMP_DIR}/sfix-before.sha"
+(cd "${SFIX_FULL}" && sha256sum Cargo.toml Cargo.lock "data/${APP_ID}.metainfo.xml" > "${SNAP_BEFORE}")
+SOUT_IDEM="${TMP_DIR}/sout-idem.txt"
+assert_ok "sync v0.2.2 idempotent" "${SYNC_VERSION}" "v0.2.2" --repo-root "${SFIX_FULL}" --date "2027-01-01" --github-output "${SOUT_IDEM}"
+assert_github_output "github-output für idempotenten Lauf" "${SOUT_IDEM}" $'version=0.2.2\ndebian_upstream_version=0.2.2\nis_prerelease=false\nchanged=false'
+assert_ok "Dateien nach idempotentem Lauf byte-identisch" bash -c "cd '${SFIX_FULL}' && sha256sum -c '${SNAP_BEFORE}' >/dev/null"
+
+SFIX_NOV="${TMP_DIR}/sfix-nov"
+make_sync_fixture "${SFIX_NOV}" "0.2.1" "version.workspace = true" "0.2.1" "${SYNC_BASE_RELEASES}"
+assert_ok "sync 0.2.2 ohne v" "${SYNC_VERSION}" "0.2.2" --repo-root "${SFIX_NOV}" --date "2026-12-31"
+assert_ok "verify nach sync 0.2.2 ohne v" "${VERIFY_VERSION}" "0.2.2" --repo-root "${SFIX_NOV}"
+assert_ok "Metainfo-URL nutzt Tag ohne v" grep -q "releases/tag/0.2.2</url>" "${SFIX_NOV}/data/${APP_ID}.metainfo.xml"
+
+SFIX_PARTIAL_META="${TMP_DIR}/sfix-partial-meta"
+make_sync_fixture "${SFIX_PARTIAL_META}" "0.2.2" "version.workspace = true" "0.2.2" "${SYNC_BASE_RELEASES}"
+SOUT_PM="${TMP_DIR}/sout-pm.txt"
+assert_ok "sync partiell (nur Metainfo veraltet)" "${SYNC_VERSION}" "v0.2.2" --repo-root "${SFIX_PARTIAL_META}" --date "2026-12-31" --github-output "${SOUT_PM}"
+assert_github_output "github-output partielles Update" "${SOUT_PM}" $'version=0.2.2\ndebian_upstream_version=0.2.2\nis_prerelease=false\nchanged=true'
+assert_ok "verify nach partiellem Metainfo-Update" "${VERIFY_VERSION}" "v0.2.2" --repo-root "${SFIX_PARTIAL_META}"
+
+SFIX_PRE="${TMP_DIR}/sfix-pre"
+make_sync_fixture "${SFIX_PRE}" "0.2.1" "version.workspace = true" "0.2.1" "${SYNC_BASE_RELEASES}"
+SOUT_PRE="${TMP_DIR}/sout-pre.txt"
+assert_ok "sync Prerelease v0.3.0-rc.1" "${SYNC_VERSION}" "v0.3.0-rc.1" --repo-root "${SFIX_PRE}" --date "2026-12-31" --github-output "${SOUT_PRE}"
+assert_github_output "github-output für v0.3.0-rc.1" "${SOUT_PRE}" $'version=0.3.0-rc.1\ndebian_upstream_version=0.3.0~rc.1\nis_prerelease=true\nchanged=true'
+assert_ok "Prerelease hat type=development in Metainfo" grep -q 'version="0.3.0-rc.1" date="2026-12-31" type="development"' "${SFIX_PRE}/data/${APP_ID}.metainfo.xml"
+
+assert_ok "sync Übergang v0.3.0-rc.1 -> v0.3.0" "${SYNC_VERSION}" "v0.3.0" --repo-root "${SFIX_PRE}" --date "2027-01-02"
+assert_ok "verify nach Übergang auf v0.3.0" "${VERIFY_VERSION}" "v0.3.0" --repo-root "${SFIX_PRE}"
+assert_fail "abgelöstes 0.3.0-rc.1 wurde aus Metainfo entfernt" grep -q '0.3.0-rc.1' "${SFIX_PRE}/data/${APP_ID}.metainfo.xml"
+assert_ok "älteres 0.2.1 bleibt nach Übergang erhalten" grep -q 'version="0.2.1"' "${SFIX_PRE}/data/${APP_ID}.metainfo.xml"
+
+SFIX_PRE_SC="${TMP_DIR}/sfix-pre-sc"
+make_sync_fixture "${SFIX_PRE_SC}" "0.3.0-rc.1" "version.workspace = true" "0.3.0-rc.1" '<releases>
+    <release version="0.3.0-rc.1" date="2026-12-30" type="development"/>
+    <release version="0.2.1" date="2026-12-28">
+      <description><p>Keep me.</p></description>
+    </release>
+  </releases>'
+assert_ok "sync Übergang selbstschließendes Prerelease -> v0.3.0" "${SYNC_VERSION}" "v0.3.0" --repo-root "${SFIX_PRE_SC}" --date "2027-01-02"
+assert_fail "selbstschließendes 0.3.0-rc.1 entfernt" grep -q '0.3.0-rc.1' "${SFIX_PRE_SC}/data/${APP_ID}.metainfo.xml"
+assert_ok "nachfolgendes 0.2.1 bleibt bei selbstschließendem Prerelease erhalten" grep -q 'Keep me\.' "${SFIX_PRE_SC}/data/${APP_ID}.metainfo.xml"
+
+SFIX_NEWER_CARGO="${TMP_DIR}/sfix-newer-cargo"
+make_sync_fixture "${SFIX_NEWER_CARGO}" "0.3.0" "version.workspace = true" "0.3.0" '<releases><release version="0.3.0" date="2026-12-31"/></releases>'
+SOUT_NC="${TMP_DIR}/sout-nc.txt"
+assert_ok "sync --if-newer überspringt neuere Cargo.toml" "${SYNC_VERSION}" "v0.2.2" --repo-root "${SFIX_NEWER_CARGO}" --if-newer --github-output "${SOUT_NC}"
+assert_github_output "github-output für --if-newer (Cargo neuer)" "${SOUT_NC}" $'version=0.2.2\ndebian_upstream_version=0.2.2\nis_prerelease=false\nchanged=false'
+
+SFIX_NEWER_META="${TMP_DIR}/sfix-newer-meta"
+make_sync_fixture "${SFIX_NEWER_META}" "0.2.1" "version.workspace = true" "0.2.1" '<releases><release version="0.3.0" date="2026-12-31"/></releases>'
+SOUT_NM="${TMP_DIR}/sout-nm.txt"
+assert_ok "sync --if-newer überspringt neuere Metainfo ohne Cargo zu ändern" "${SYNC_VERSION}" "v0.2.2" --repo-root "${SFIX_NEWER_META}" --if-newer --github-output "${SOUT_NM}"
+assert_github_output "github-output für --if-newer (Metainfo neuer)" "${SOUT_NM}" $'version=0.2.2\ndebian_upstream_version=0.2.2\nis_prerelease=false\nchanged=false'
+assert_ok "Cargo.toml bleibt bei --if-newer Metainfo-Skip auf 0.2.1" grep -q 'version = "0.2.1"' "${SFIX_NEWER_META}/Cargo.toml"
+
+if command -v appstreamcli >/dev/null 2>&1; then
+    for rel_tag in v0.2.2 v0.2.2-rc.1; do
+        REAL_COPY="${TMP_DIR}/real-${rel_tag}"
+        mkdir -p "${REAL_COPY}/data" "${REAL_COPY}/crates/merge-tracks-core" "${REAL_COPY}/crates/merge-tracks-cli" "${REAL_COPY}/crates/merge-tracks-gui"
+        cp "${REPO_ROOT}/Cargo.toml" "${REAL_COPY}/Cargo.toml"
+        cp "${REPO_ROOT}/Cargo.lock" "${REAL_COPY}/Cargo.lock"
+        cp "${REPO_ROOT}/crates/merge-tracks-core/Cargo.toml" "${REAL_COPY}/crates/merge-tracks-core/Cargo.toml"
+        cp "${REPO_ROOT}/crates/merge-tracks-cli/Cargo.toml" "${REAL_COPY}/crates/merge-tracks-cli/Cargo.toml"
+        cp "${REPO_ROOT}/crates/merge-tracks-gui/Cargo.toml" "${REAL_COPY}/crates/merge-tracks-gui/Cargo.toml"
+        cp "${REPO_ROOT}/data/${APP_ID}.metainfo.xml" "${REAL_COPY}/data/${APP_ID}.metainfo.xml"
+        assert_ok "sync auf Kopie des echten Repos (${rel_tag})" "${SYNC_VERSION}" "${rel_tag}" --repo-root "${REAL_COPY}" --date "2026-12-31"
+        assert_ok "appstreamcli validate --pedantic --strict (${rel_tag})" appstreamcli validate --pedantic --strict --no-net "${REAL_COPY}/data/${APP_ID}.metainfo.xml"
+        if [[ "${rel_tag}" == "v0.2.2-rc.1" ]]; then
+            assert_ok "sync Übergang echtes Repo v0.2.2-rc.1 -> v0.2.2" "${SYNC_VERSION}" "v0.2.2" --repo-root "${REAL_COPY}" --date "2027-01-02"
+            assert_ok "appstreamcli validate --pedantic --strict nach Übergang v0.2.2" appstreamcli validate --pedantic --strict --no-net "${REAL_COPY}/data/${APP_ID}.metainfo.xml"
+        fi
+    done
+fi
+
+for bad_tag in v0.2 vv0.2.2; do
+    assert_fail "sync Negativtest: ungültiges Tag '${bad_tag}'" "${SYNC_VERSION}" "${bad_tag}" --repo-root "${SFIX_NOV}"
+done
+assert_fail "sync Negativtest: ungültiges Datum" "${SYNC_VERSION}" "v0.2.3" --repo-root "${SFIX_NOV}" --date "2026-99-99"
+assert_fail "sync Negativtest: Downgrade v0.1.5 ohne --if-newer" "${SYNC_VERSION}" "v0.1.5" --repo-root "${SFIX_NOV}"
+assert_fail "sync Negativtest: älterer Release-Eintrag v0.1.0" "${SYNC_VERSION}" "v0.1.0" --repo-root "${SFIX_FULL}"
+
+SFIX_MEMBER_BAD="${TMP_DIR}/sfix-member-bad"
+make_sync_fixture "${SFIX_MEMBER_BAD}" "0.2.1" 'version = "0.1.9"' "0.2.1" "${SYNC_BASE_RELEASES}"
+assert_fail "sync Negativtest: abweichende Member-Version" "${SYNC_VERSION}" "v0.2.2" --repo-root "${SFIX_MEMBER_BAD}"
+
+echo ""
+echo "=== 9. Tests für merge-release-notes.sh ==="
+INSTALL_MD="${TMP_DIR}/install-notes.md"
+cat > "${INSTALL_MD}" <<'EOF'
+## Installation (Ubuntu 26.04 LTS, amd64 / Wayland)
+
+```bash
+sha256sum -c merge-tracks_0.2.2-1_amd64.deb.sha256
+```
+
+**SHA256 (`merge-tracks_0.2.2-1_amd64.deb`):** `abc123`
+EOF
+
+EMPTY_MD="${TMP_DIR}/empty.md"
+: > "${EMPTY_MD}"
+MERGED_EMPTY="${TMP_DIR}/merged-empty.md"
+assert_ok "merge-release-notes mit leerem Body" "${MERGE_NOTES}" --existing-file "${EMPTY_MD}" --install-notes-file "${INSTALL_MD}" --output-file "${MERGED_EMPTY}"
+assert_ok "merged-empty enthält Installations-Header" grep -q '^## Installation (Ubuntu 26\.04 LTS, amd64 / Wayland)$' "${MERGED_EMPTY}"
+
+CRLF_MD="${TMP_DIR}/crlf.md"
+python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b"## What\x27s Changed\r\n* feat: test (#1)\r\n")' "${CRLF_MD}"
+MERGED_CRLF="${TMP_DIR}/merged-crlf.md"
+assert_ok "merge-release-notes mit CRLF und What's Changed" "${MERGE_NOTES}" --existing-file "${CRLF_MD}" --install-notes-file "${INSTALL_MD}" --output-file "${MERGED_CRLF}"
+check_merged_crlf() {
+    python3 - "${MERGED_CRLF}" <<'PY'
+import pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_bytes()
+assert b"\r" not in raw, "CR gefunden"
+text = raw.decode("utf-8")
+assert text.startswith("## Installation (Ubuntu 26.04 LTS, amd64 / Wayland)\n")
+assert "\n\n## What's Changed\n* feat: test (#1)\n" in text
+PY
+}
+assert_ok "merge-release-notes normalisiert CRLF und stellt Install voran" check_merged_crlf
+
+INSTALL_V2_MD="${TMP_DIR}/install-notes-v2.md"
+cat > "${INSTALL_V2_MD}" <<'EOF'
+## Installation (Ubuntu 26.04 LTS, amd64 / Wayland)
+
+```bash
+sha256sum -c merge-tracks_0.2.2-1_amd64.deb.sha256
+```
+
+**SHA256 (`merge-tracks_0.2.2-1_amd64.deb`):** `def456`
+EOF
+MERGED_IDEM="${TMP_DIR}/merged-idem.md"
+assert_ok "merge-release-notes idempotentes Ersetzen" "${MERGE_NOTES}" --existing-file "${MERGED_CRLF}" --install-notes-file "${INSTALL_V2_MD}" --output-file "${MERGED_IDEM}"
+check_merged_idem() {
+    python3 - "${MERGED_IDEM}" <<'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+assert text.count("## Installation (Ubuntu 26.04 LTS, amd64 / Wayland)") == 1
+assert "def456" in text and "abc123" not in text
+assert text.count("## What's Changed") == 1
+assert "* feat: test (#1)" in text
+PY
+}
+assert_ok "merge-release-notes ersetzt Installations-Abschnitt ohne Duplikate" check_merged_idem
+
+echo ""
+echo "=== 10. Git-Integrationstests für push-release-version.sh ==="
+setup_git_env() {
+    local base="$1"
+    local bare="${base}/origin.git"
+    local work="${base}/work"
+    mkdir -p "${base}"
+    git init --bare -b main "${bare}" >/dev/null 2>&1
+    git clone "${bare}" "${work}" >/dev/null 2>&1
+    git -C "${work}" config user.name "Test User"
+    git -C "${work}" config user.email "test@example.com"
+    make_sync_fixture "${work}" "0.2.1" "version.workspace = true" "0.2.1" "${SYNC_BASE_RELEASES}"
+    git -C "${work}" add .
+    git -C "${work}" commit -m "chore: initial 0.2.1" >/dev/null 2>&1
+    git -C "${work}" push -u origin main >/dev/null 2>&1
+}
+
+# 10a. TAG == MAIN mit Änderungen -> main + Tag wandern auf Bump-Commit
+G1="${TMP_DIR}/git-case-same"
+setup_git_env "${G1}"
+git -C "${G1}/work" tag v0.2.2 HEAD
+git -C "${G1}/work" push origin v0.2.2 >/dev/null 2>&1
+G1_CI="${G1}/ci"
+git clone "${G1}/origin.git" "${G1_CI}" >/dev/null 2>&1
+git -C "${G1_CI}" checkout --detach v0.2.2 >/dev/null 2>&1
+"${SYNC_VERSION}" v0.2.2 --repo-root "${G1_CI}" --date "2026-12-31" >/dev/null
+assert_ok "push-release-version: TAG == MAIN mit Änderungen" bash -c "cd '${G1_CI}' && '${PUSH_VERSION}' v0.2.2 0.2.2"
+check_g1() {
+    local main_sha tag_target changed_files
+    main_sha="$(git --git-dir="${G1}/origin.git" rev-parse refs/heads/main)"
+    tag_target="$(git --git-dir="${G1}/origin.git" rev-parse 'refs/tags/v0.2.2^{}')"
+    [[ "${main_sha}" == "${tag_target}" ]]
+    changed_files="$(git --git-dir="${G1}/origin.git" diff-tree --no-commit-id --name-only -r "${main_sha}" | sort | tr '\n' ' ')"
+    [[ "${changed_files}" == "Cargo.lock Cargo.toml data/${APP_ID}.metainfo.xml " ]]
+}
+assert_ok "origin/main und Tag v0.2.2 zeigen auf Bump-Commit (nur 3 Dateien)" check_g1
+
+# 10b. Keine Änderungen -> kein neuer Commit
+BEFORE_10B="$(git --git-dir="${G1}/origin.git" rev-parse refs/heads/main)"
+assert_ok "push-release-version: keine Änderungen -> No-Op" bash -c "cd '${G1_CI}' && '${PUSH_VERSION}' v0.2.2 0.2.2"
+AFTER_10B="$(git --git-dir="${G1}/origin.git" rev-parse refs/heads/main)"
+assert_ok "origin/main unverändert bei No-Op" test "${BEFORE_10B}" = "${AFTER_10B}"
+
+# 10c. main ist weiter vorgerückt (TAG ist Vorfahre von main) -> Worktree aktualisiert main, Tag bleibt
+G2="${TMP_DIR}/git-case-ahead"
+setup_git_env "${G2}"
+git -C "${G2}/work" tag v0.2.2 HEAD
+G2_TAG_SHA="$(git -C "${G2}/work" rev-parse HEAD)"
+echo "later" > "${G2}/work/NOTES.txt"
+git -C "${G2}/work" add NOTES.txt
+git -C "${G2}/work" commit -m "feat: later commit" >/dev/null 2>&1
+git -C "${G2}/work" push origin main v0.2.2 >/dev/null 2>&1
+G2_CI="${G2}/ci"
+git clone "${G2}/origin.git" "${G2_CI}" >/dev/null 2>&1
+git -C "${G2_CI}" checkout --detach v0.2.2 >/dev/null 2>&1
+"${SYNC_VERSION}" v0.2.2 --repo-root "${G2_CI}" --date "2026-12-31" >/dev/null
+assert_ok "push-release-version: main vorgerückt (Worktree)" bash -c "cd '${G2_CI}' && '${PUSH_VERSION}' v0.2.2 0.2.2"
+check_g2() {
+    local main_cargo tag_sha
+    main_cargo="$(git --git-dir="${G2}/origin.git" show refs/heads/main:Cargo.toml)"
+    tag_sha="$(git --git-dir="${G2}/origin.git" rev-parse 'refs/tags/v0.2.2^{}')"
+    printf '%s\n' "${main_cargo}" | grep -q 'version = "0.2.2"'
+    [[ "${tag_sha}" == "${G2_TAG_SHA}" ]]
+}
+assert_ok "main auf 0.2.2 aktualisiert, Tag bleibt auf ursprünglichem Commit" check_g2
+
+# 10d. main bereits auf 0.3.0 -> kein Downgrade bei Tag v0.2.2
+G3="${TMP_DIR}/git-case-newer"
+setup_git_env "${G3}"
+git -C "${G3}/work" tag v0.2.2 HEAD
+"${SYNC_VERSION}" v0.3.0 --repo-root "${G3}/work" --date "2027-01-05" >/dev/null
+git -C "${G3}/work" add .
+git -C "${G3}/work" commit -m "chore: bump 0.3.0" >/dev/null 2>&1
+git -C "${G3}/work" push origin main v0.2.2 >/dev/null 2>&1
+G3_MAIN_BEFORE="$(git --git-dir="${G3}/origin.git" rev-parse refs/heads/main)"
+G3_CI="${G3}/ci"
+git clone "${G3}/origin.git" "${G3_CI}" >/dev/null 2>&1
+git -C "${G3_CI}" checkout --detach v0.2.2 >/dev/null 2>&1
+"${SYNC_VERSION}" v0.2.2 --repo-root "${G3_CI}" --date "2026-12-31" >/dev/null
+assert_ok "push-release-version: main bereits 0.3.0 -> kein Downgrade" bash -c "cd '${G3_CI}' && '${PUSH_VERSION}' v0.2.2 0.2.2"
+G3_MAIN_AFTER="$(git --git-dir="${G3}/origin.git" rev-parse refs/heads/main)"
+assert_ok "origin/main unverändert bei bereits höherer Version" test "${G3_MAIN_BEFORE}" = "${G3_MAIN_AFTER}"
+
+# 10e. Tag auf separatem Branch (kein Vorfahre von main) -> main bleibt unverändert
+G4="${TMP_DIR}/git-case-branch"
+setup_git_env "${G4}"
+G4_MAIN_BEFORE="$(git --git-dir="${G4}/origin.git" rev-parse refs/heads/main)"
+git -C "${G4}/work" checkout -b release-branch >/dev/null 2>&1
+echo "branch" > "${G4}/work/BRANCH.txt"
+git -C "${G4}/work" add BRANCH.txt
+git -C "${G4}/work" commit -m "chore: branch commit" >/dev/null 2>&1
+git -C "${G4}/work" tag v0.2.2 HEAD
+git -C "${G4}/work" push origin release-branch v0.2.2 >/dev/null 2>&1
+G4_CI="${G4}/ci"
+git clone "${G4}/origin.git" "${G4_CI}" >/dev/null 2>&1
+git -C "${G4_CI}" checkout --detach v0.2.2 >/dev/null 2>&1
+"${SYNC_VERSION}" v0.2.2 --repo-root "${G4_CI}" --date "2026-12-31" >/dev/null
+assert_ok "push-release-version: Tag auf separatem Branch" bash -c "cd '${G4_CI}' && '${PUSH_VERSION}' v0.2.2 0.2.2"
+G4_MAIN_AFTER="$(git --git-dir="${G4}/origin.git" rev-parse refs/heads/main)"
+assert_ok "origin/main unverändert bei Tag auf separatem Branch" test "${G4_MAIN_BEFORE}" = "${G4_MAIN_AFTER}"
 
 echo ""
 echo "Alle ${PASS_COUNT} Tests erfolgreich bestanden."
