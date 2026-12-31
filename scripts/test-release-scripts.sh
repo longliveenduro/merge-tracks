@@ -994,7 +994,15 @@ assert_github_output "github-output für --if-newer (Metainfo neuer)" "${SOUT_NM
 assert_ok "Cargo.toml bleibt bei --if-newer Metainfo-Skip auf 0.2.1" grep -q 'version = "0.2.1"' "${SFIX_NEWER_META}/Cargo.toml"
 
 if command -v appstreamcli >/dev/null 2>&1; then
-    for rel_tag in v0.2.2 v0.2.2-rc.1; do
+    NEXT_VERSION="$(python3 - "${REAL_VERSION}" <<'PY'
+import re, sys
+m = re.match(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", sys.argv[1])
+assert m, f"Unexpected REAL_VERSION: {sys.argv[1]}"
+major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+print(f"{major}.{minor}.{patch + 1}")
+PY
+)"
+    for rel_tag in "v${NEXT_VERSION}" "v${NEXT_VERSION}-rc.1"; do
         REAL_COPY="${TMP_DIR}/real-${rel_tag}"
         mkdir -p "${REAL_COPY}/data" "${REAL_COPY}/crates/merge-tracks-core" "${REAL_COPY}/crates/merge-tracks-cli" "${REAL_COPY}/crates/merge-tracks-gui"
         cp "${REPO_ROOT}/Cargo.toml" "${REAL_COPY}/Cargo.toml"
@@ -1005,9 +1013,9 @@ if command -v appstreamcli >/dev/null 2>&1; then
         cp "${REPO_ROOT}/data/${APP_ID}.metainfo.xml" "${REAL_COPY}/data/${APP_ID}.metainfo.xml"
         assert_ok "sync auf Kopie des echten Repos (${rel_tag})" "${SYNC_VERSION}" "${rel_tag}" --repo-root "${REAL_COPY}" --date "2026-12-31"
         assert_ok "appstreamcli validate --pedantic --strict (${rel_tag})" appstreamcli validate --pedantic --strict --no-net "${REAL_COPY}/data/${APP_ID}.metainfo.xml"
-        if [[ "${rel_tag}" == "v0.2.2-rc.1" ]]; then
-            assert_ok "sync Übergang echtes Repo v0.2.2-rc.1 -> v0.2.2" "${SYNC_VERSION}" "v0.2.2" --repo-root "${REAL_COPY}" --date "2027-01-02"
-            assert_ok "appstreamcli validate --pedantic --strict nach Übergang v0.2.2" appstreamcli validate --pedantic --strict --no-net "${REAL_COPY}/data/${APP_ID}.metainfo.xml"
+        if [[ "${rel_tag}" == "v${NEXT_VERSION}-rc.1" ]]; then
+            assert_ok "sync Übergang echtes Repo v${NEXT_VERSION}-rc.1 -> v${NEXT_VERSION}" "${SYNC_VERSION}" "v${NEXT_VERSION}" --repo-root "${REAL_COPY}" --date "2027-01-02"
+            assert_ok "appstreamcli validate --pedantic --strict nach Übergang v${NEXT_VERSION}" appstreamcli validate --pedantic --strict --no-net "${REAL_COPY}/data/${APP_ID}.metainfo.xml"
         fi
     done
 fi
