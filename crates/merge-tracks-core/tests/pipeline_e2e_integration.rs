@@ -19,7 +19,7 @@ use serde_json::Value;
 use tokio::process::Command;
 
 const DURATION_TOLERANCE_SEC: f64 = 0.30;
-const EXPECTED_FILENAME: &str = "Der Antichrist - Fluch auf das Christenthum - Kapitel 58.mp3";
+const EXPECTED_FILENAME: &str = "Der Antichrist - Kapitel 58.mp3";
 
 async fn run_cmd(binary: &str, args: &[&str]) -> String {
     let output = Command::new(binary)
@@ -290,7 +290,10 @@ async fn end_to_end_pipeline_snaps_silence_and_exports_tagged_mp3_with_cover() {
         "End-to-End-Gesamtdauer",
     );
     assert_eq!(out_probe.tag("title"), Some("Kapitel 58"));
-    assert_eq!(out_probe.tag("album"), Some("Der Antichrist"));
+    assert_eq!(
+        out_probe.tag("album"),
+        Some("Der Antichrist - Fluch auf das Christenthum")
+    );
     assert_eq!(out_probe.tag("artist"), Some("Friedrich Nietzsche"));
     assert_eq!(out_probe.tag("album_artist"), Some("Friedrich Nietzsche"));
     assert_eq!(
@@ -495,16 +498,112 @@ async fn issue_27_deterministic_filename_overrides_llm_snake_case_and_passes_tra
         .await
         .expect("analysis should succeed");
 
-    let expected = "Der Antichrist - Fluch auf das Christenthum - Kapitel 59.mp3";
+    let expected = "Der Antichrist - Kapitel 59.mp3";
     assert_eq!(outcome.plan.metadata.output_filename, expected);
     assert_eq!(outcome.output_path, dir.path().join(expected));
     assert_eq!(
         outcome.plan.metadata.album,
-        "Der Antichrist – Fluch auf das Christentum"
+        "Der Antichrist - Fluch auf das Christenthum"
     );
     assert!(
         mock.analyze_calls()[0]
             .rendered_prompt
             .contains("Der Antichrist - Fluch auf das Christenthum")
     );
+}
+
+#[tokio::test]
+async fn issue_67_morgenroethe_multipart_filename_without_subtitle_and_full_album_tag() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    generate_track2_mono(&dir.path().join("track1.mp3")).await;
+    let transcript_path = dir.path().join("morgenroethe.txt");
+    fs::write(
+        &transcript_path,
+        "\u{FEFF}Morgenröthe - \r\n\
+Gedanken über die moralischen Vorurtheile\r\n\
+\r\n\
+Prompt 1:\r\n\
+—----------\r\n\
+Bitte erzähle nur Vorrede, Kapitel 1.\r\n\
+Morgenröthe - Gedanken über die moralischen Vorurtheile\r\n\
+Vorrede\r\n\
+Kapitel 1\r\n\
+Erster Abschnitt.\r\n\
+\r\n\
+Morgenröthe - Gedanken über die moralischen Vorurtheile\r\n\
+Buch 1\r\n\
+Kapitel 1\r\n\
+Zweiter Abschnitt.\r\n",
+    )
+    .expect("write transcript");
+
+    let cases = [
+        (
+            0usize,
+            "Vorrede",
+            "Vorrede - Kapitel 1",
+            1u32,
+            "Morgenröthe - Vorrede - Kapitel 1.mp3",
+        ),
+        (
+            1usize,
+            "Buch 1",
+            "Buch 1 - Kapitel 1",
+            2u32,
+            "Morgenröthe - Buch 1 - Kapitel 1.mp3",
+        ),
+    ];
+    for (toc_index, wrong_book, title, expected_track, expected_filename) in cases {
+        let mock = build_multipart_mock(toc_index, wrong_book, title);
+        let mut request = AnalyzeRequest::new(dir.path());
+        request.transcript = Some(TranscriptInput::LocalFile(transcript_path.clone()));
+        request.user_config_source = UserConfigSource::Disabled;
+
+        let outcome = analyze_and_build_plan(&request, &mock, |_| {})
+            .await
+            .expect("analysis should succeed");
+        assert_eq!(outcome.plan.metadata.output_filename, expected_filename);
+        assert_eq!(outcome.output_path, dir.path().join(expected_filename));
+        assert_eq!(outcome.plan.metadata.title, title);
+        assert_eq!(
+            outcome.plan.metadata.album,
+            "Morgenröthe - Gedanken über die moralischen Vorurtheile"
+        );
+        assert_eq!(outcome.plan.metadata.track_number, Some(expected_track));
+        assert!(
+            mock.analyze_calls()[0]
+                .rendered_prompt
+                .contains("Morgenröthe - Gedanken über die moralischen Vorurtheile")
+        );
+    }
+}
+
+fn build_multipart_mock(toc_index: usize, wrong_book: &str, title: &str) -> MockLlmAnalyzer {
+    MockLlmAnalyzer::new(
+        ChapterIdentification {
+            book_title: wrong_book.to_owned(),
+            chapter_number: Some(1),
+            chapter_title: title.to_owned(),
+            output_basename: title.to_owned(),
+            matched_toc_index: Some(toc_index),
+            reasoning: "Test".to_owned(),
+        },
+        RawMergeSuggestion {
+            track_order: vec![1],
+            between_track_pauses: Vec::new(),
+            internal_splits: Vec::new(),
+            metadata: SuggestedMetadata {
+                title: "Kapitel 1".to_owned(),
+                album: "Morgenröte".to_owned(),
+                artist: "Friedrich Nietzsche".to_owned(),
+                album_artist: "Friedrich Nietzsche".to_owned(),
+                description:
+                    "Friedrich Nietzsche: Morgenröthe - Gedanken über die moralischen Vorurtheile"
+                        .to_owned(),
+                track_number: Some(1),
+                output_filename: format!("{title}.mp3"),
+            },
+            notes: Vec::new(),
+        },
+    )
 }

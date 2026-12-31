@@ -248,6 +248,7 @@ mod tests {
             subtitle: None,
             annotation: None,
             book_title: Some("Der Antichrist".to_owned()),
+            part_title: None,
             track_number: 59,
             has_bonus_section: false,
             bonus_heading: None,
