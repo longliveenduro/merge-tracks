@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "merge-tracks-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "merge-tracks-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "merge-tracks-gui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "merge-tracks-core",

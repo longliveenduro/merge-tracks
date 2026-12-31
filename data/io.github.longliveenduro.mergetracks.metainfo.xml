@@ -97,6 +97,13 @@
   <url type="contribute">https://github.com/longliveenduro/merge-tracks</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.2" date="2026-12-31">
+      <url type="details">https://github.com/longliveenduro/merge-tracks/releases/tag/v0.2.2</url>
+      <description>
+        <p>Release 0.2.2 with improvements and bug fixes. See the GitHub Release notes for details.</p>
+        <p xml:lang="de">Release 0.2.2 mit Verbesserungen und Fehlerbehebungen. Details stehen in den GitHub-Release-Notes.</p>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-28">
       <description>
         <p>Supply-chain security release adding cryptographic GitHub Build-Provenance Attestations (SLSA) for Ubuntu 26.04 LTS .deb packages.</p>
