@@ -55,17 +55,19 @@ pub fn sanitize_mp3_filename(raw: &str) -> Result<String, SanitizeError> {
 /// Prüft, ob `name` ein sicherer, einzelner Dateiname ohne Pfad- oder Steuerzeichen ist.
 #[must_use]
 pub fn is_safe_filename(name: &str) -> bool {
-    if name.is_empty() || name.len() > MAX_FILENAME_BYTES || name.contains("..") {
-        return false;
-    }
-    if name.starts_with(is_edge_trim_char) || name.ends_with(is_edge_trim_char) {
-        return false;
-    }
-    if name.chars().any(is_disallowed_in_safe_filename) {
+    if !has_valid_filename_surface(name) || name.chars().any(is_disallowed_in_safe_filename) {
         return false;
     }
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn has_valid_filename_surface(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_FILENAME_BYTES
+        && !name.contains("..")
+        && !name.starts_with(is_edge_trim_char)
+        && !name.ends_with(is_edge_trim_char)
 }
 
 /// Verbindet `output_dir` sicher mit einem bereinigten MP3-Dateinamen.

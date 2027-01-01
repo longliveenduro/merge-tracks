@@ -514,11 +514,19 @@ mod tests {
         assert!((paused.pause_duration_sec - 1.5).abs() < 1e-9);
         assert!((paused.post_duration_sec - 3.0).abs() < 1e-9);
         assert!((paused.total_duration_sec - 7.5).abs() < 1e-9);
-        assert!(paused.filter_graph.contains("asplit=2"));
-        assert!(paused.filter_graph.contains("anullsrc=r=44100:cl=stereo"));
-        assert!(paused.filter_graph.contains("afade=t=out"));
-        assert!(paused.filter_graph.contains("afade=t=in"));
-        assert!(paused.filter_graph.contains("concat=n=3:v=0:a=1[out]"));
+        for expected in [
+            "asplit=2",
+            "anullsrc=r=44100:cl=stereo",
+            "afade=t=out",
+            "afade=t=in",
+            "concat=n=3:v=0:a=1[out]",
+        ] {
+            assert!(
+                paused.filter_graph.contains(expected),
+                "missing {expected} in {}",
+                paused.filter_graph
+            );
+        }
 
         let continuous = build_preview_spec(
             &plan,

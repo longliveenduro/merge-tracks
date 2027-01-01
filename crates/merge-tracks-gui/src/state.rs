@@ -1102,6 +1102,23 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
+    fn sample_command_spec() -> FfmpegCommandSpec {
+        FfmpegCommandSpec {
+            binary: PathBuf::from("ffmpeg"),
+            preview_args: Vec::new(),
+            filter_graph: FilterGraph {
+                script: "[0:a]concat=n=1:v=0:a=1[out]".to_owned(),
+                concat_segments: 1,
+                pause_segments: 0,
+                applied_internal_splits: 1,
+            },
+            uses_filter_script: false,
+            expected_duration_sec: 11.5,
+            output_path: PathBuf::from("/tmp/Buch - Kapitel 1.mp3"),
+            overwrite: false,
+        }
+    }
+
     fn sample_outcome(confidence: Confidence) -> AnalysisOutcome {
         let track = TrackInfo {
             index: 1,
@@ -1134,25 +1151,11 @@ mod tests {
             confidence,
             warning: None,
         });
-        let spec = FfmpegCommandSpec {
-            binary: PathBuf::from("ffmpeg"),
-            preview_args: Vec::new(),
-            filter_graph: FilterGraph {
-                script: "[0:a]concat=n=1:v=0:a=1[out]".to_owned(),
-                concat_segments: 1,
-                pause_segments: 0,
-                applied_internal_splits: 1,
-            },
-            uses_filter_script: false,
-            expected_duration_sec: 11.5,
-            output_path: PathBuf::from("/tmp/Buch - Kapitel 1.mp3"),
-            overwrite: false,
-        };
         AnalysisOutcome {
             config: Config::default(),
             plan,
             output_path: PathBuf::from("/tmp/Buch - Kapitel 1.mp3"),
-            command_spec: spec,
+            command_spec: sample_command_spec(),
             chapter: ChapterIdentification {
                 book_title: "Buch".to_owned(),
                 chapter_number: Some(1),

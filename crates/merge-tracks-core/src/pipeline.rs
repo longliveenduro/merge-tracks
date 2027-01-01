@@ -456,15 +456,13 @@ where
         .iter()
         .map(AudioInput::from_track_info)
         .collect();
-    let (chapter, matched_section, suggestion) = run_llm_stages(
-        analyzer,
-        &config,
-        &audio_inputs,
-        transcript_doc.as_ref(),
-        &mut warnings,
-        &mut on_event,
-    )
-    .await?;
+    let llm_input = LlmStageInput {
+        config: &config,
+        audio_inputs: &audio_inputs,
+        transcript_doc: transcript_doc.as_ref(),
+    };
+    let (chapter, matched_section, suggestion) =
+        run_llm_stages(analyzer, &llm_input, &mut warnings, &mut on_event).await?;
 
     let context = PlanBuildContext {
         config: &config,
@@ -497,11 +495,15 @@ where
     Ok((discovery, tracks, transcript))
 }
 
+struct LlmStageInput<'a> {
+    config: &'a Config,
+    audio_inputs: &'a [AudioInput],
+    transcript_doc: Option<&'a TranscriptDocument>,
+}
+
 async fn run_llm_stages<'a, F>(
     analyzer: &dyn LlmAnalyzer,
-    config: &Config,
-    audio_inputs: &[AudioInput],
-    transcript_doc: Option<&'a TranscriptDocument>,
+    input: &LlmStageInput<'a>,
     warnings: &mut Vec<PipelineWarning>,
     on_event: &mut F,
 ) -> Result<
@@ -515,13 +517,19 @@ async fn run_llm_stages<'a, F>(
 where
     F: FnMut(PipelineEvent),
 {
-    let chapter =
-        identify_chapter_stage(analyzer, &audio_inputs[0], transcript_doc, on_event).await?;
-    let matched_section = match_transcript_section(transcript_doc, &chapter, warnings, on_event);
+    let chapter = identify_chapter_stage(
+        analyzer,
+        &input.audio_inputs[0],
+        input.transcript_doc,
+        on_event,
+    )
+    .await?;
+    let matched_section =
+        match_transcript_section(input.transcript_doc, &chapter, warnings, on_event);
     let stage_input = MergeStageInput {
-        config,
-        audio_inputs,
-        transcript_doc,
+        config: input.config,
+        audio_inputs: input.audio_inputs,
+        transcript_doc: input.transcript_doc,
         chapter: &chapter,
         matched_section,
     };

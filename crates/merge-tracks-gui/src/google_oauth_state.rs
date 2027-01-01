@@ -621,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn status_transitions_cover_checking_empty_and_locked() {
+    fn status_transitions_cover_checking_and_empty() {
         let mut state = GoogleOAuthState::new(None);
         assert_eq!(state.view_status(), GoogleOAuthViewStatus::Checking);
         assert!(!state.can_start_login(false));
@@ -634,7 +634,11 @@ mod tests {
         assert!(!state.can_start_login(true));
         assert!(!state.can_relogin_without_file());
         assert_eq!(state.primary_login_label(), "Anmelden…");
+    }
 
+    #[test]
+    fn status_transitions_cover_locked() {
+        let mut state = GoogleOAuthState::new(None);
         state.apply_checked(KeyringAvailability::Locked, None, None);
         assert_eq!(state.view_status(), GoogleOAuthViewStatus::KeyringLocked);
         assert!(state.can_unlock(false));

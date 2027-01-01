@@ -548,8 +548,13 @@ pub fn parse_ffprobe_json(json: &str) -> Result<AudioProbe, AudioError> {
         .iter()
         .find(|s| s.codec_type.as_deref() == Some("audio"))
         .ok_or(AudioError::NoAudioStream)?;
-    let format = raw.format.as_ref();
+    parse_audio_stream_probe(stream, raw.format.as_ref())
+}
 
+fn parse_audio_stream_probe(
+    stream: &RawFfprobeStream,
+    format: Option<&RawFfprobeFormat>,
+) -> Result<AudioProbe, AudioError> {
     let codec = parse_required_non_empty("streams.codec_name", stream.codec_name.as_deref())?;
     let sample_rate = parse_sample_rate(stream.sample_rate.as_deref())?;
     let (channels, channel_layout) =

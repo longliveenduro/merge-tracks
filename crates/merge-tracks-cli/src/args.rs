@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_google_auth_subcommands_and_rejects_conflicts() {
+    fn parses_google_auth_login_variants_and_rejects_conflicts() {
         let login_file = Cli::try_parse_from([
             "merge-tracks",
             "google-auth",
@@ -386,6 +386,22 @@ mod tests {
             })
         ));
 
+        assert!(
+            Cli::try_parse_from([
+                "merge-tracks",
+                "google-auth",
+                "login",
+                "--credentials",
+                "a.json",
+                "--client-id",
+                "id",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_google_auth_status_and_logout() {
         let status = Cli::try_parse_from(["merge-tracks", "google-auth", "status"])
             .expect("google-auth status");
         assert!(matches!(
@@ -403,19 +419,6 @@ mod tests {
                 action: GoogleAuthCommand::Logout { local_only: true }
             })
         ));
-
-        assert!(
-            Cli::try_parse_from([
-                "merge-tracks",
-                "google-auth",
-                "login",
-                "--credentials",
-                "a.json",
-                "--client-id",
-                "id",
-            ])
-            .is_err()
-        );
     }
 
     #[test]

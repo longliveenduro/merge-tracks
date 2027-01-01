@@ -114,10 +114,14 @@ impl SilenceInterval {
 
     /// Prüft Endlichkeit, Nicht-Negativität, Reihenfolge und Plausibilität von `mid_sec`.
     pub fn validate(&self) -> Result<(), ModelError> {
-        ensure_non_negative_finite("silence_interval.start_sec", self.start_sec)?;
-        ensure_non_negative_finite("silence_interval.end_sec", self.end_sec)?;
-        ensure_non_negative_finite("silence_interval.mid_sec", self.mid_sec)?;
-        ensure_non_negative_finite("silence_interval.duration_sec", self.duration_sec)?;
+        for (field, value) in [
+            ("silence_interval.start_sec", self.start_sec),
+            ("silence_interval.end_sec", self.end_sec),
+            ("silence_interval.mid_sec", self.mid_sec),
+            ("silence_interval.duration_sec", self.duration_sec),
+        ] {
+            ensure_non_negative_finite(field, value)?;
+        }
         if self.end_sec < self.start_sec {
             return Err(ModelError::InvalidValue {
                 field: "silence_interval.end_sec",

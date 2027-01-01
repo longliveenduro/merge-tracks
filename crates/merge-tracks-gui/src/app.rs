@@ -429,14 +429,14 @@ impl SimpleComponent for App {
             .detach_worker(())
             .forward(sender.input_sender(), AppMsg::Worker);
 
-        let mut model = Self::new(
-            root.clone(),
+        let mut model = Self::new(AppInitParts {
+            window: root.clone(),
             sections,
             review_widgets,
             syncing,
             worker,
             settings,
-        );
+        });
         model.memory = memory;
         model.refresh_discovery();
         model.last_error = restored.problem.clone().or_else(|| {
@@ -489,33 +489,35 @@ impl SimpleComponent for App {
     }
 }
 
+struct AppInitParts {
+    window: adw::ApplicationWindow,
+    sections: GuiSections,
+    review_widgets: ReviewSectionWidgets,
+    syncing: Rc<Cell<bool>>,
+    worker: WorkerController<PipelineWorker>,
+    settings: GuiSettings,
+}
+
 impl App {
-    fn new(
-        window: adw::ApplicationWindow,
-        sections: GuiSections,
-        review_widgets: ReviewSectionWidgets,
-        syncing: Rc<Cell<bool>>,
-        worker: WorkerController<PipelineWorker>,
-        settings: GuiSettings,
-    ) -> Self {
+    fn new(parts: AppInitParts) -> Self {
         let view_stack = adw::ViewStack::new();
         let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let review_page = view_stack.add_titled(&placeholder, Some("placeholder"), "Review");
         Self {
-            window,
+            window: parts.window,
             toast_overlay: adw::ToastOverlay::new(),
             view_stack,
             review_page,
-            sections,
-            review_widgets,
+            sections: parts.sections,
+            review_widgets: parts.review_widgets,
             banner_bar: gtk::Box::new(gtk::Orientation::Horizontal, 8),
             banner_label: gtk::Label::new(None),
             banner_progress: gtk::ProgressBar::new(),
-            syncing,
+            syncing: parts.syncing,
             pulsing: Rc::new(Cell::new(false)),
             pulse_timer_active: Rc::new(Cell::new(false)),
-            worker,
-            settings,
+            worker: parts.worker,
+            settings: parts.settings,
             memory: InputMemory::default(),
             discovery_preview: None,
             prompt_error: None,

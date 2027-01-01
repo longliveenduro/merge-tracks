@@ -1087,23 +1087,29 @@ fn extract_google_doc_id(url: &Url, original: &str) -> Result<String, Transcript
         .path_segments()
         .map(Iterator::collect)
         .unwrap_or_default();
-    let doc_id = match segments.as_slice() {
-        ["document", "d", id, ..] => *id,
-        ["document", "u", user_idx, "d", id, ..]
-            if !user_idx.is_empty() && user_idx.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            *id
+    let doc_id = match_google_doc_id_segment(&segments).ok_or_else(|| {
+        TranscriptError::InvalidGoogleDocUrl {
+            url: original.to_owned(),
+            reason: "erwarteter Pfad '/document/d/<DOC_ID>/...' fehlt".to_owned(),
         }
-        ["a", domain, "document", "d", id, ..] if !domain.is_empty() => *id,
-        _ => {
-            return Err(TranscriptError::InvalidGoogleDocUrl {
-                url: original.to_owned(),
-                reason: "erwarteter Pfad '/document/d/<DOC_ID>/...' fehlt".to_owned(),
-            });
-        }
-    };
+    })?;
     validate_google_doc_id(doc_id, original)?;
     Ok(doc_id.to_owned())
+}
+
+fn match_google_doc_id_segment<'a>(segments: &[&'a str]) -> Option<&'a str> {
+    match segments {
+        ["document", "d", id, ..] => Some(*id),
+        ["document", "u", user_idx, "d", id, ..] if is_ascii_digits_non_empty(user_idx) => {
+            Some(*id)
+        }
+        ["a", domain, "document", "d", id, ..] if !domain.is_empty() => Some(*id),
+        _ => None,
+    }
+}
+
+fn is_ascii_digits_non_empty(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn validate_google_doc_id(doc_id: &str, original: &str) -> Result<(), TranscriptError> {
@@ -2089,17 +2095,21 @@ fn match_named_section_prefix(cleaned: &str) -> Option<(ChapterKind, &str, &str)
 fn match_keyword_prefix<'a>(input: &'a str, keywords: &[&str]) -> Option<(&'a str, &'a str)> {
     let lower = input.to_lowercase();
     for keyword in keywords {
-        if let Some(after) = lower.strip_prefix(keyword) {
-            let boundary_ok = after.is_empty()
-                || after.starts_with(char::is_whitespace)
-                || after.starts_with(':')
-                || after.starts_with('(');
-            if boundary_ok && input.is_char_boundary(keyword.len()) {
-                return Some((&input[..keyword.len()], &input[keyword.len()..]));
-            }
+        if let Some(after) = lower.strip_prefix(keyword)
+            && is_keyword_boundary(after)
+            && input.is_char_boundary(keyword.len())
+        {
+            return Some((&input[..keyword.len()], &input[keyword.len()..]));
         }
     }
     None
+}
+
+fn is_keyword_boundary(after: &str) -> bool {
+    after.is_empty()
+        || after.starts_with(char::is_whitespace)
+        || after.starts_with(':')
+        || after.starts_with('(')
 }
 
 fn parse_heading_tail(tail: &str) -> Option<(Option<String>, Option<String>)> {
@@ -2390,16 +2400,17 @@ fn build_chapters_and_warnings(
             split_body_and_bonus(&raw.lines, &options.bonus_heading_prefixes);
 
         if let Some(&existing_idx) = index_by_key.get(&key) {
-            handle_duplicate_section(
-                &mut chapters[existing_idx],
-                raw,
+            let content = SectionContent {
                 body,
                 bonus_heading,
                 bonus_text,
+            };
+            let dup = DuplicateContext {
                 key,
-                &mut duplicate_counts,
-                &mut warnings,
-            );
+                counts: &mut duplicate_counts,
+                warnings: &mut warnings,
+            };
+            handle_duplicate_section(&mut chapters[existing_idx], raw, content, dup);
             continue;
         }
 
@@ -2411,44 +2422,52 @@ fn build_chapters_and_warnings(
     (chapters, warnings)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_duplicate_section(
-    existing: &mut ChapterSection,
-    raw: RawSection,
+struct SectionContent {
     body: String,
     bonus_heading: Option<String>,
     bonus_text: Option<String>,
+}
+
+struct DuplicateContext<'a> {
     key: ChapterKey,
-    duplicate_counts: &mut HashMap<ChapterKey, usize>,
-    warnings: &mut Vec<TranscriptWarning>,
+    counts: &'a mut HashMap<ChapterKey, usize>,
+    warnings: &'a mut Vec<TranscriptWarning>,
+}
+
+fn handle_duplicate_section(
+    existing: &mut ChapterSection,
+    raw: RawSection,
+    content: SectionContent,
+    dup: DuplicateContext<'_>,
 ) {
     let existing_is_empty = existing.body.is_empty() && existing.bonus_text.is_none();
     if existing_is_empty {
-        existing.body = body;
-        existing.bonus_heading = bonus_heading;
-        existing.bonus_text = bonus_text;
+        existing.body = content.body;
+        existing.bonus_heading = content.bonus_heading;
+        existing.bonus_text = content.bonus_text;
         existing.entry.has_bonus_section = existing.bonus_heading.is_some();
         existing
             .entry
             .bonus_heading
             .clone_from(&existing.bonus_heading);
-        warnings.push(TranscriptWarning::RepeatedAdjacentHeading {
-            heading: raw.parsed.heading,
-        });
+        dup.warnings
+            .push(TranscriptWarning::RepeatedAdjacentHeading {
+                heading: raw.parsed.heading,
+            });
         return;
     }
-    let occurrences = duplicate_counts.entry(key).or_insert(1);
+    let occurrences = dup.counts.entry(dup.key).or_insert(1);
     *occurrences += 1;
     let total_occurrences = *occurrences;
     existing.alternatives.push(ChapterAlternative {
         label: raw.variant_label,
         heading: raw.parsed.heading,
-        body,
-        bonus_heading,
-        bonus_text,
+        body: content.body,
+        bonus_heading: content.bonus_heading,
+        bonus_text: content.bonus_text,
     });
     existing.entry.alternative_count = existing.alternatives.len();
-    warnings.push(TranscriptWarning::DuplicateChapter {
+    dup.warnings.push(TranscriptWarning::DuplicateChapter {
         canonical_title: existing.entry.canonical_title.clone(),
         chapter_number: existing.entry.chapter_number,
         occurrences: total_occurrences,
@@ -2512,18 +2531,17 @@ fn is_bonus_heading(line: &str, bonus_prefixes: &[String]) -> bool {
         return false;
     }
     let lower = cleaned.to_lowercase();
-    for prefix in bonus_prefixes {
-        let prefix_lower = prefix.trim().to_lowercase();
-        if prefix_lower.is_empty() {
-            continue;
-        }
-        if let Some(after) = lower.strip_prefix(&prefix_lower)
-            && is_bonus_heading_tail(cleaned, after)
-        {
-            return true;
-        }
-    }
-    false
+    bonus_prefixes
+        .iter()
+        .any(|prefix| matches_bonus_prefix(cleaned, &lower, prefix))
+}
+
+fn matches_bonus_prefix(cleaned: &str, lower: &str, prefix: &str) -> bool {
+    let prefix_lower = prefix.trim().to_lowercase();
+    !prefix_lower.is_empty()
+        && lower
+            .strip_prefix(&prefix_lower)
+            .is_some_and(|after| is_bonus_heading_tail(cleaned, after))
 }
 
 fn is_bonus_heading_tail(cleaned: &str, after: &str) -> bool {
@@ -3139,7 +3157,7 @@ Abschließende Gedanken.\r\n";
     }
 
     #[test]
-    fn antichrist_fixture_keeps_duplicate_chapter_and_extracts_single_chapter() {
+    fn antichrist_fixture_keeps_duplicate_chapter_alternatives() {
         let doc = parse_transcript_str(
             sample_antichrist_fixture(),
             &TranscriptParseOptions::default(),
@@ -3172,7 +3190,15 @@ Abschließende Gedanken.\r\n";
 
         let ch26 = doc.chapter_by_number(26).expect("chapter 26");
         assert_eq!(ch26.entry.track_number, 27);
+    }
 
+    #[test]
+    fn antichrist_fixture_extracts_single_chapter_58() {
+        let doc = parse_transcript_str(
+            sample_antichrist_fixture(),
+            &TranscriptParseOptions::default(),
+        )
+        .expect("fixture should parse");
         let ch58 = doc
             .extract_chapter_by_number(58)
             .expect("chapter 58 excerpt");
@@ -3896,6 +3922,19 @@ Prompt 1:\r\n\
 Prompt 2:\r\n\
 —----------\r\n";
 
+    fn assert_morgenroethe_first_entry(entry: &ChapterEntry) {
+        assert_eq!(entry.kind, ChapterKind::Chapter(1));
+        assert_eq!(entry.chapter_number, Some(1));
+        assert_eq!(entry.part_title.as_deref(), Some("Vorrede"));
+        assert_eq!(entry.canonical_title, "Vorrede - Kapitel 1");
+        assert_eq!(
+            entry.book_title.as_deref(),
+            Some("Morgenröthe - Gedanken über die moralischen Vorurtheile")
+        );
+        assert_eq!(entry.track_number, 1);
+        assert!(entry.has_bonus_section);
+    }
+
     #[test]
     fn morgenroethe_fixture_preserves_book_title_and_part_without_prompt_loss() {
         let doc = parse_transcript_str(MORGENROETHE_FIXTURE, &TranscriptParseOptions::default())
@@ -3909,24 +3948,12 @@ Prompt 2:\r\n\
             Some("Morgenröthe - Gedanken über die moralischen Vorurtheile")
         );
 
-        let entry = &doc.chapters[0].entry;
-        assert_eq!(entry.kind, ChapterKind::Chapter(1));
-        assert_eq!(entry.chapter_number, Some(1));
-        assert_eq!(entry.part_title.as_deref(), Some("Vorrede"));
-        assert_eq!(entry.canonical_title, "Vorrede - Kapitel 1");
-        assert_eq!(
-            entry.book_title.as_deref(),
-            Some("Morgenröthe - Gedanken über die moralischen Vorurtheile")
-        );
-        assert_eq!(entry.track_number, 1);
-        assert!(entry.has_bonus_section);
+        assert_morgenroethe_first_entry(&doc.chapters[0].entry);
         assert!(doc.chapters[0].body.contains("unter die Erde."));
         assert!(!doc.chapters[0].full_text().contains("Prompt 1:"));
     }
 
-    #[test]
-    fn multipart_book_avoids_collisions_tracks_parts_and_groups_gaps() {
-        let text = "\
+    const MULTIPART_BOOK_FIXTURE: &str = "\
 Morgenröthe - Gedanken über die moralischen Vorurtheile\n\
 Vorrede\n\
 Kapitel 1\n\
@@ -3959,7 +3986,9 @@ Buch zwei zwei.\n\
 Kapitel 4\n\
 Buch zwei vier.\n";
 
-        let doc = parse_transcript_str(text, &TranscriptParseOptions::default())
+    #[test]
+    fn multipart_book_avoids_collisions_tracks_parts_and_groups_gaps() {
+        let doc = parse_transcript_str(MULTIPART_BOOK_FIXTURE, &TranscriptParseOptions::default())
             .expect("multipart doc should parse");
         assert_eq!(doc.chapters.len(), 8);
         assert!(

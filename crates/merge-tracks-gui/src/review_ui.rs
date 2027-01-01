@@ -764,6 +764,48 @@ fn build_between_row(
         .margin_start(12)
         .margin_end(12)
         .build();
+    let (header, switch, preview_btn) = build_between_row_header(item, syncing, sender);
+
+    let (pause_row, adjustment, pause_label) = build_pause_slider_row(max_pause_sec, syncing, {
+        let tx = sender.clone();
+        move |val| {
+            tx.input(AppMsg::Review(ReviewMsg::SetBetweenPauseDuration(
+                after_idx, val,
+            )))
+        }
+    });
+    let reason_entry = build_reason_entry("Begründung (optional)", syncing, {
+        let tx = sender.clone();
+        move |text| {
+            tx.input(AppMsg::Review(ReviewMsg::SetBetweenPauseReason(
+                after_idx, text,
+            )))
+        }
+    });
+
+    content.append(&header);
+    content.append(&pause_row);
+    content.append(&reason_entry);
+    let row = gtk::ListBoxRow::builder()
+        .activatable(false)
+        .child(&content)
+        .build();
+    BetweenRowWidgets {
+        row,
+        switch,
+        preview_btn,
+        adjustment,
+        pause_label,
+        reason_entry,
+    }
+}
+
+fn build_between_row_header(
+    item: &BetweenPauseRowView,
+    syncing: &Rc<Cell<bool>>,
+    sender: &ComponentSender<App>,
+) -> (gtk::Box, gtk::Switch, gtk::Button) {
+    let after_idx = item.after_track_index;
     let header = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
@@ -799,39 +841,7 @@ fn build_between_row(
     header.append(&title);
     header.append(&switch);
     header.append(&preview_btn);
-
-    let (pause_row, adjustment, pause_label) = build_pause_slider_row(max_pause_sec, syncing, {
-        let tx = sender.clone();
-        move |val| {
-            tx.input(AppMsg::Review(ReviewMsg::SetBetweenPauseDuration(
-                after_idx, val,
-            )))
-        }
-    });
-    let reason_entry = build_reason_entry("Begründung (optional)", syncing, {
-        let tx = sender.clone();
-        move |text| {
-            tx.input(AppMsg::Review(ReviewMsg::SetBetweenPauseReason(
-                after_idx, text,
-            )))
-        }
-    });
-
-    content.append(&header);
-    content.append(&pause_row);
-    content.append(&reason_entry);
-    let row = gtk::ListBoxRow::builder()
-        .activatable(false)
-        .child(&content)
-        .build();
-    BetweenRowWidgets {
-        row,
-        switch,
-        preview_btn,
-        adjustment,
-        pause_label,
-        reason_entry,
-    }
+    (header, switch, preview_btn)
 }
 
 fn sync_single_between_row(
@@ -923,27 +933,17 @@ fn build_add_split_expander(sender: &ComponentSender<App>) -> AddSplitForm {
         .css_classes(["suggested-action"])
         .halign(gtk::Align::End)
         .build();
-    connect_add_split_button(
-        &add_btn,
-        sender,
-        AddSplitInputs {
-            dropdown: &dropdown,
-            track_indices: &track_indices,
-            ts_spin: &ts_spin,
-            pause_spin: &pause_spin,
-            reason_entry: &reason_entry,
-            snap_switch: &snap_switch,
-        },
-    );
+    let inputs = AddSplitInputs {
+        dropdown: &dropdown,
+        track_indices: &track_indices,
+        ts_spin: &ts_spin,
+        pause_spin: &pause_spin,
+        reason_entry: &reason_entry,
+        snap_switch: &snap_switch,
+    };
+    connect_add_split_button(&add_btn, sender, &inputs);
 
-    let box_row = build_add_split_layout(
-        &dropdown,
-        &ts_spin,
-        &pause_spin,
-        &reason_entry,
-        &snap_switch,
-        &add_btn,
-    );
+    let box_row = build_add_split_layout(&inputs, &add_btn);
     expander.add_row(&box_row);
     AddSplitForm {
         expander,
@@ -964,7 +964,7 @@ struct AddSplitInputs<'a> {
 fn connect_add_split_button(
     btn: &gtk::Button,
     sender: &ComponentSender<App>,
-    inputs: AddSplitInputs<'_>,
+    inputs: &AddSplitInputs<'_>,
 ) {
     let tx = sender.clone();
     let dd = inputs.dropdown.clone();
@@ -990,14 +990,7 @@ fn connect_add_split_button(
     });
 }
 
-fn build_add_split_layout(
-    dropdown: &gtk::DropDown,
-    ts_spin: &gtk::SpinButton,
-    pause_spin: &gtk::SpinButton,
-    reason_entry: &gtk::Entry,
-    snap_switch: &gtk::Switch,
-    add_btn: &gtk::Button,
-) -> gtk::Box {
+fn build_add_split_layout(inputs: &AddSplitInputs<'_>, add_btn: &gtk::Button) -> gtk::Box {
     let container = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(8)
@@ -1010,16 +1003,16 @@ fn build_add_split_layout(
         .orientation(gtk::Orientation::Horizontal)
         .spacing(10)
         .build();
-    top.append(&labeled_inline("Track:", dropdown));
-    top.append(&labeled_inline("Zeit (s):", ts_spin));
-    top.append(&labeled_inline("Zusätzl. Pause (s):", pause_spin));
+    top.append(&labeled_inline("Track:", inputs.dropdown));
+    top.append(&labeled_inline("Zeit (s):", inputs.ts_spin));
+    top.append(&labeled_inline("Zusätzl. Pause (s):", inputs.pause_spin));
 
     let bottom = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(10)
         .build();
-    bottom.append(reason_entry);
-    bottom.append(&labeled_inline("Einrasten:", snap_switch));
+    bottom.append(inputs.reason_entry);
+    bottom.append(&labeled_inline("Einrasten:", inputs.snap_switch));
     bottom.append(add_btn);
 
     container.append(&top);

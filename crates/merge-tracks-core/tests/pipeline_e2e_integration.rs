@@ -218,6 +218,40 @@ fn dir_entry_names(dir: &Path) -> Vec<String> {
     names
 }
 
+async fn assert_exported_chapter58_mp3(path: &Path, expected_duration_sec: f64) {
+    let out_probe = probe_audio(path).await.expect("probe output");
+    assert_eq!(out_probe.codec, "mp3");
+    assert_eq!(out_probe.sample_rate, 44_100);
+    assert_eq!(out_probe.channel_layout, "stereo");
+    assert_eq!(out_probe.bitrate_bps, Some(320_000));
+    assert_close(
+        out_probe.duration_sec,
+        expected_duration_sec,
+        DURATION_TOLERANCE_SEC,
+        "End-to-End-Gesamtdauer",
+    );
+    for (key, expected) in [
+        ("title", "Kapitel 58"),
+        ("album", "Der Antichrist - Fluch auf das Christenthum"),
+        ("artist", "Friedrich Nietzsche"),
+        ("album_artist", "Friedrich Nietzsche"),
+        ("description", "Der Antichrist - Kapitel 58"),
+        ("track", "59"),
+    ] {
+        assert_eq!(out_probe.tag(key), Some(expected), "tag {key}");
+    }
+
+    let json = ffprobe_json(path).await;
+    let cover_stream = json["streams"]
+        .as_array()
+        .expect("streams")
+        .iter()
+        .find(|s| s["codec_type"] == "video")
+        .expect("attached cover stream");
+    assert_eq!(cover_stream["disposition"]["attached_pic"], 1);
+    assert_eq!(&json["format"]["tags"]["title"], "Kapitel 58");
+}
+
 #[tokio::test]
 async fn end_to_end_pipeline_snaps_silence_and_exports_tagged_mp3_with_cover() {
     let (dir, transcript_path) = setup_fixture_dir().await;
@@ -276,41 +310,11 @@ async fn end_to_end_pipeline_snaps_silence_and_exports_tagged_mp3_with_cover() {
             .any(|e| matches!(e, PipelineEvent::ExportProgress(p) if p.finished))
     );
 
-    let out_probe = probe_audio(&export_result.output_path)
-        .await
-        .expect("probe output");
-    assert_eq!(out_probe.codec, "mp3");
-    assert_eq!(out_probe.sample_rate, 44_100);
-    assert_eq!(out_probe.channel_layout, "stereo");
-    assert_eq!(out_probe.bitrate_bps, Some(320_000));
-    assert_close(
-        out_probe.duration_sec,
+    assert_exported_chapter58_mp3(
+        &export_result.output_path,
         outcome.plan.total_duration_sec(),
-        DURATION_TOLERANCE_SEC,
-        "End-to-End-Gesamtdauer",
-    );
-    assert_eq!(out_probe.tag("title"), Some("Kapitel 58"));
-    assert_eq!(
-        out_probe.tag("album"),
-        Some("Der Antichrist - Fluch auf das Christenthum")
-    );
-    assert_eq!(out_probe.tag("artist"), Some("Friedrich Nietzsche"));
-    assert_eq!(out_probe.tag("album_artist"), Some("Friedrich Nietzsche"));
-    assert_eq!(
-        out_probe.tag("description"),
-        Some("Der Antichrist - Kapitel 58")
-    );
-    assert_eq!(out_probe.tag("track"), Some("59"));
-
-    let json = ffprobe_json(&export_result.output_path).await;
-    let cover_stream = json["streams"]
-        .as_array()
-        .expect("streams")
-        .iter()
-        .find(|s| s["codec_type"] == "video")
-        .expect("attached cover stream");
-    assert_eq!(cover_stream["disposition"]["attached_pic"], 1);
-    assert_eq!(&json["format"]["tags"]["title"], "Kapitel 58");
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -370,11 +374,7 @@ async fn dry_run_leaves_directory_untouched_and_from_plan_exports_without_llm() 
     assert_eq!(mock.analyze_calls().len(), 1);
 }
 
-#[tokio::test]
-async fn low_confidence_blocks_auto_but_succeeds_when_allowed_and_audio_only_warns() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    generate_track2_mono(&dir.path().join("track1.mp3")).await;
-
+fn build_audio_only_low_confidence_mock() -> MockLlmAnalyzer {
     let suggestion = RawMergeSuggestion {
         track_order: vec![1],
         between_track_pauses: Vec::new(),
@@ -393,7 +393,7 @@ async fn low_confidence_blocks_auto_but_succeeds_when_allowed_and_audio_only_war
         },
         notes: Vec::new(),
     };
-    let mock = MockLlmAnalyzer::new(
+    MockLlmAnalyzer::new(
         ChapterIdentification {
             book_title: "Unbekannt".to_owned(),
             chapter_number: None,
@@ -403,7 +403,14 @@ async fn low_confidence_blocks_auto_but_succeeds_when_allowed_and_audio_only_war
             reasoning: "Kein TOC".to_owned(),
         },
         suggestion,
-    );
+    )
+}
+
+#[tokio::test]
+async fn low_confidence_blocks_auto_but_succeeds_when_allowed_and_audio_only_warns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    generate_track2_mono(&dir.path().join("track1.mp3")).await;
+    let mock = build_audio_only_low_confidence_mock();
 
     let mut request = AnalyzeRequest::new(dir.path());
     request.transcript = None;
