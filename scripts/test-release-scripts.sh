@@ -712,6 +712,170 @@ jobs:
 EOF
 assert_fail "Negativtest: taiki-e/install-action ohne fallback: none" check_workflow_sha_pinning "${FIX_WF_NO_FALLBACK}"
 
+check_msrv_consistency() {
+    local cargo_toml="$1"
+    local workflow_file="$2"
+    python3 - "${cargo_toml}" "${workflow_file}" <<'PY'
+import pathlib
+import re
+import sys
+import tomllib
+
+cargo_path = pathlib.Path(sys.argv[1])
+workflow_path = pathlib.Path(sys.argv[2])
+
+
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def parse_kv(text: str) -> tuple[str, str] | None:
+    stripped = text.strip()
+    if not stripped or stripped.startswith("#") or ":" not in stripped:
+        return None
+    key, value = stripped.split(":", 1)
+    return key.strip(), value.strip()
+
+
+def fail(msg: str) -> None:
+    print(f"FAIL (MSRV-Konsistenz): {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+workspace = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
+rust_version = workspace.get("workspace", {}).get("package", {}).get("rust-version")
+if not isinstance(rust_version, str) or not re.match(r"^\d+\.\d+(?:\.\d+)?$", rust_version):
+    fail(f"Ungültige oder fehlende workspace.package.rust-version in {cargo_path}: {rust_version!r}")
+
+member_paths = sorted((cargo_path.parent / "crates").glob("*/Cargo.toml"))
+if not member_paths:
+    fail(f"Keine Workspace-Member unter {cargo_path.parent / 'crates'} gefunden")
+
+for member_path in member_paths:
+    member = tomllib.loads(member_path.read_text(encoding="utf-8"))
+    rv = member.get("package", {}).get("rust-version")
+    if rv != {"workspace": True}:
+        fail(f"{member_path} muss 'rust-version.workspace = true' verwenden, gefunden: {rv!r}")
+
+lines = workflow_path.read_text(encoding="utf-8").splitlines()
+in_jobs = False
+in_msrv = False
+in_steps = False
+raw_steps: list[list[str]] = []
+
+for line in lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    ind = indent_of(line)
+    if ind == 0:
+        in_jobs = stripped == "jobs:"
+        in_msrv = False
+        in_steps = False
+        continue
+    if in_jobs and ind == 2 and re.match(r"^[A-Za-z0-9_-]+:$", stripped):
+        in_msrv = stripped == "msrv:"
+        in_steps = False
+        continue
+    if in_msrv:
+        if ind == 4:
+            in_steps = stripped == "steps:"
+            continue
+        if in_steps:
+            if stripped.startswith("- ") and ind == 6:
+                raw_steps.append(["        " + line[8:]])
+            elif raw_steps:
+                raw_steps[-1].append(line)
+
+if not raw_steps:
+    fail(f"Job 'msrv' mit steps fehlt in {workflow_path}")
+
+toolchains: list[str] = []
+runs: list[str] = []
+
+for raw in raw_steps:
+    uses_val = ""
+    with_map: dict[str, str] = {}
+    run_lines: list[str] = []
+    in_with = False
+    with_key_indent: int | None = None
+    step_key_indent: int | None = None
+    in_step_run = False
+    step_run_indent = 0
+    for sline in raw:
+        sstripped = sline.strip()
+        if not sstripped or sstripped.startswith("#"):
+            continue
+        sind = indent_of(sline)
+        if in_step_run:
+            if sind > step_run_indent:
+                run_lines.append(sstripped)
+                continue
+            in_step_run = False
+        if step_key_indent is None:
+            step_key_indent = sind
+        if in_with:
+            if sind > step_key_indent:
+                if with_key_indent is None:
+                    with_key_indent = sind
+                if sind == with_key_indent:
+                    kv = parse_kv(sline)
+                    if kv:
+                        with_map[kv[0]] = kv[1]
+                continue
+            in_with = False
+            with_key_indent = None
+        if sind == step_key_indent:
+            kv = parse_kv(sline)
+            if not kv:
+                continue
+            k, v = kv
+            if k == "uses":
+                uses_val = v
+            elif k == "with":
+                in_with = True
+            elif k == "run":
+                if v in ("|", "|-", ">", ">-"):
+                    in_step_run = True
+                    step_run_indent = sind
+                else:
+                    run_lines.append(v)
+    if uses_val.startswith("dtolnay/rust-toolchain@"):
+        toolchains.append(with_map.get("toolchain", "").strip().strip("'\""))
+    if run_lines:
+        runs.append("\n".join(run_lines))
+
+if toolchains != [rust_version]:
+    fail(
+        f"Job 'msrv' in {workflow_path} muss toolchain {rust_version!r} nutzen, "
+        f"gefunden: {toolchains!r}"
+    )
+
+expected_cmd = "cargo check --locked --workspace --all-targets"
+if not any(expected_cmd in run_cmd for run_cmd in runs):
+    fail(f"Job 'msrv' in {workflow_path} muss '{expected_cmd}' ausführen")
+
+print(f"MSRV-Konsistenz OK: rust-version={rust_version}, {len(member_paths)} Member, CI-Job 'msrv' abgeglichen.")
+PY
+}
+
+assert_ok "MSRV-Konsistenz Cargo.toml <-> ci.yml" check_msrv_consistency "${REPO_ROOT}/Cargo.toml" "${REPO_ROOT}/.github/workflows/ci.yml"
+
+FIX_WF_MSRV_MISMATCH="${TMP_DIR}/wf-msrv-mismatch.yml"
+cat > "${FIX_WF_MSRV_MISMATCH}" <<'EOF'
+name: Bad MSRV
+on: push
+jobs:
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.85"
+      - run: cargo check --locked --workspace --all-targets
+EOF
+assert_fail "Negativtest: abweichende MSRV-Toolchain (1.85 vs Cargo.toml)" check_msrv_consistency "${REPO_ROOT}/Cargo.toml" "${FIX_WF_MSRV_MISMATCH}"
+
 echo ""
 echo "=== 7. Dependabot-Konfiguration prüfen (.github/dependabot.yml) ==="
 check_dependabot_config() {
