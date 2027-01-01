@@ -2862,7 +2862,7 @@ Abschließende Gedanken.\r\n";
         ));
         assert!(matches!(
             classify_transcript_source("/tmp/buch.txt"),
-            Ok(TranscriptSourceSpec::LocalFile(path)) if path == *"/tmp/buch.txt"
+            Ok(TranscriptSourceSpec::LocalFile(path)) if path == Path::new("/tmp/buch.txt")
         ));
     }
 

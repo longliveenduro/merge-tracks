@@ -956,13 +956,13 @@ fn merge_tags(
 }
 
 fn validate_total_duration(total_duration_sec: Option<f64>) -> Result<(), AudioError> {
-    if let Some(duration) = total_duration_sec {
-        if !duration.is_finite() || duration < 0.0 {
-            return Err(AudioError::ParseSilenceDetect {
-                line: "EOF".to_owned(),
-                reason: format!("Gesamtdauer muss endlich und >= 0 sein (gefunden: {duration})"),
-            });
-        }
+    if let Some(duration) = total_duration_sec
+        && (!duration.is_finite() || duration < 0.0)
+    {
+        return Err(AudioError::ParseSilenceDetect {
+            line: "EOF".to_owned(),
+            reason: format!("Gesamtdauer muss endlich und >= 0 sein (gefunden: {duration})"),
+        });
     }
     Ok(())
 }
