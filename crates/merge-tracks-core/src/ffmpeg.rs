@@ -373,16 +373,22 @@ impl ProgressParser {
         let (raw_key, raw_value) = line.trim().split_once('=')?;
         let key = raw_key.trim();
         let value = raw_value.trim();
+        if key == "progress" {
+            return self.finalize_block(value);
+        }
+        self.apply_progress_field(key, value);
+        None
+    }
+
+    fn apply_progress_field(&mut self, key: &str, value: &str) {
         match key {
             "out_time_us" => self.pending_out_time_us = parse_microseconds_to_sec(value),
             "out_time_ms" => self.pending_out_time_ms = parse_microseconds_to_sec(value),
             "out_time" => self.pending_out_time_str = parse_clock_time_sec(value),
             "speed" => self.pending_speed = parse_speed(value),
             "total_size" => self.pending_total_size = value.parse::<u64>().ok(),
-            "progress" => return self.finalize_block(value),
             _ => {}
         }
-        None
     }
 
     fn finalize_block(&mut self, status: &str) -> Option<ExportProgress> {
@@ -532,15 +538,7 @@ where
     F: FnMut(ExportProgress),
 {
     let (spec, parent_dir) = prepare_export(plan, output_path, options)?;
-    let last_progress = execute_and_persist(
-        plan,
-        &spec,
-        parent_dir,
-        output_path,
-        options,
-        &mut on_progress,
-    )
-    .await?;
+    let last_progress = execute_and_persist(plan, &spec, parent_dir, &mut on_progress).await?;
 
     Ok(ExportResult {
         output_path: output_path.to_path_buf(),
@@ -566,8 +564,6 @@ async fn execute_and_persist<F>(
     plan: &MergePlan,
     spec: &FfmpegCommandSpec,
     parent_dir: &Path,
-    output_path: &Path,
-    options: &ExportOptions,
     on_progress: &mut F,
 ) -> Result<Option<ExportProgress>, FfmpegError>
 where
@@ -577,10 +573,10 @@ where
     let temp_output = create_temp_output(parent_dir)?;
     let exec_args = build_exec_args(plan, spec, temp_script.as_ref(), temp_output.path());
 
-    let mut child = spawn_ffmpeg(&options.ffmpeg_bin, &exec_args)?;
+    let mut child = spawn_ffmpeg(&spec.binary, &exec_args)?;
     let last_progress =
         wait_for_ffmpeg(&mut child, spec.expected_duration_sec, on_progress).await?;
-    persist_temp_output(temp_output, output_path, options.overwrite)?;
+    persist_temp_output(temp_output, &spec.output_path, spec.overwrite)?;
     drop(temp_script);
     Ok(last_progress)
 }
@@ -781,28 +777,42 @@ fn collect_active_splits<'a>(
     let mut active: Vec<&'a InternalSplit> = Vec::new();
     for &split in splits {
         let ts = split.snapped_timestamp_sec;
-        if !ts.is_finite() || ts <= 0.0 || ts >= track.duration_sec {
-            return Err(FfmpegError::InvalidSplitTimestamp {
-                track_index: track.index,
-                timestamp_sec: ts,
-                track_duration_sec: track.duration_sec,
-            });
-        }
+        validate_split_bounds(track, ts)?;
         if split.pause_duration_sec <= 0.0 {
             continue;
         }
-        if let Some(prev) = active.last()
-            && (ts - prev.snapped_timestamp_sec).abs() <= MIN_SPLIT_SEPARATION_SEC
-        {
-            return Err(FfmpegError::DuplicateOrOverlappingSplit {
-                track_index: track.index,
-                first_timestamp_sec: prev.snapped_timestamp_sec,
-                second_timestamp_sec: ts,
-            });
-        }
+        ensure_split_separated(track.index, active.last().copied(), ts)?;
         active.push(split);
     }
     Ok(active)
+}
+
+fn validate_split_bounds(track: &TrackInfo, ts: f64) -> Result<(), FfmpegError> {
+    if !ts.is_finite() || ts <= 0.0 || ts >= track.duration_sec {
+        return Err(FfmpegError::InvalidSplitTimestamp {
+            track_index: track.index,
+            timestamp_sec: ts,
+            track_duration_sec: track.duration_sec,
+        });
+    }
+    Ok(())
+}
+
+fn ensure_split_separated(
+    track_index: u32,
+    prev: Option<&InternalSplit>,
+    ts: f64,
+) -> Result<(), FfmpegError> {
+    if let Some(prev) = prev
+        && (ts - prev.snapped_timestamp_sec).abs() <= MIN_SPLIT_SEPARATION_SEC
+    {
+        return Err(FfmpegError::DuplicateOrOverlappingSplit {
+            track_index,
+            first_timestamp_sec: prev.snapped_timestamp_sec,
+            second_timestamp_sec: ts,
+        });
+    }
+    Ok(())
 }
 
 fn format_atrim_filter(start: Option<f64>, end: Option<f64>) -> String {
@@ -1474,7 +1484,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_graph_rejects_invalid_inputs_and_splits() {
+    fn filter_graph_rejects_empty_tracks_and_invalid_encoding() {
         let empty = MergePlan::new(
             Vec::new(),
             AudioMetadata::default(),
@@ -1509,7 +1519,10 @@ mod tests {
                 ..
             })
         ));
+    }
 
+    #[test]
+    fn filter_graph_rejects_duplicate_pauses_and_invalid_splits() {
         let mut dup_pause = MergePlan::new(
             vec![sample_track(1, 5.0), sample_track(2, 5.0)],
             AudioMetadata::default(),

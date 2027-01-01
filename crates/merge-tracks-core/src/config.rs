@@ -1026,7 +1026,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn default_pause_and_silence_values_match_plan() {
+    fn default_pause_policy_values_match_plan() {
         let cfg = Config::default();
         assert_eq!(cfg.prompt.template, DEFAULT_PROMPT_TEMPLATE);
         assert_eq!(cfg.pause_policy.after_title_sec, 1.5);
@@ -1035,6 +1035,12 @@ mod tests {
         assert_eq!(cfg.pause_policy.before_bonus_sec, 1.5);
         assert_eq!(cfg.pause_policy.min_pause_sec, 0.3);
         assert_eq!(cfg.pause_policy.max_pause_sec, 1.5);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn default_silence_values_match_plan() {
+        let cfg = Config::default();
         assert_eq!(cfg.silence.noise_db, -35.0);
         assert_eq!(cfg.silence.min_duration_sec, 0.25);
         assert_eq!(cfg.silence.snap_window_sec, 2.0);
@@ -1471,26 +1477,28 @@ min_edge_distance_sec = 0.5
         assert!(msg.contains("{{foo}}"));
         assert!(msg.contains("{{transcript_url}}"));
 
-        assert!(matches!(
-            validate_prompt_template("Test {{}}"),
-            Err(ConfigError::EmptyPlaceholder)
-        ));
-        assert!(matches!(
-            validate_prompt_template("Test {{   }}"),
-            Err(ConfigError::EmptyPlaceholder)
-        ));
-        assert!(matches!(
-            validate_prompt_template("Test {{transcript_url"),
-            Err(ConfigError::UnclosedPlaceholder)
-        ));
-        assert!(matches!(
-            validate_prompt_template("Test {{a\nb}}"),
-            Err(ConfigError::UnclosedPlaceholder)
-        ));
-        assert!(matches!(
-            validate_prompt_template("Test {{a {{track_list}}"),
-            Err(ConfigError::UnclosedPlaceholder)
-        ));
+        for input in ["Test {{}}", "Test {{   }}"] {
+            assert!(
+                matches!(
+                    validate_prompt_template(input),
+                    Err(ConfigError::EmptyPlaceholder)
+                ),
+                "expected EmptyPlaceholder for {input:?}"
+            );
+        }
+        for input in [
+            "Test {{transcript_url",
+            "Test {{a\nb}}",
+            "Test {{a {{track_list}}",
+        ] {
+            assert!(
+                matches!(
+                    validate_prompt_template(input),
+                    Err(ConfigError::UnclosedPlaceholder)
+                ),
+                "expected UnclosedPlaceholder for {input:?}"
+            );
+        }
     }
 
     #[test]

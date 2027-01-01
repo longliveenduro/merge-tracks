@@ -1331,8 +1331,10 @@ mod tests {
             missing_terminal,
             WorkerOutput::Failed { job_id: 12, .. }
         ));
+    }
 
-        // Nicht verfügbarer Store meldet KeyringFailed mit Availability
+    #[test]
+    fn worker_keyring_unavailable_reports_failed_with_availability() {
         let failing_store = Arc::new(InMemoryApiKeyStore::failing(
             SimulatedKeyringFailure::Unavailable("kein Daemon".to_owned()),
         ));

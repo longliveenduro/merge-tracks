@@ -1348,27 +1348,6 @@ pub async fn revoke_google_oauth_token(
     ))
 }
 
-/// Führt den vollständigen Loopback-Login mit Standard-Scope (`drive.readonly`) aus.
-pub async fn complete_loopback_login<F>(
-    credentials: &GoogleOAuthClientCredentials,
-    endpoints: &GoogleOAuthEndpoints,
-    store: &dyn GoogleOAuthStore,
-    callback_timeout: Duration,
-    http_timeout: Duration,
-    on_auth_url: F,
-) -> Result<GoogleOAuthTokenSummary, GoogleOAuthError>
-where
-    F: FnOnce(&str),
-{
-    let options = GoogleOAuthLoginOptions {
-        scope: GoogleOAuthScope::DriveReadonly,
-        endpoints: endpoints.clone(),
-        callback_timeout,
-        http_timeout,
-    };
-    complete_loopback_login_with_options(credentials, store, &options, on_auth_url).await
-}
-
 /// Führt den vollständigen Loopback-Login mit konfigurierbarem Scope und Timeouts aus.
 pub async fn complete_loopback_login_with_options<F>(
     credentials: &GoogleOAuthClientCredentials,
@@ -1782,8 +1761,24 @@ mod tests {
             .expect("callback text")
     }
 
+    async fn send_callback_to_session(
+        creds: &GoogleOAuthClientCredentials,
+        endpoints: &GoogleOAuthEndpoints,
+        query: &str,
+    ) -> Result<AuthorizationCallback, GoogleOAuthError> {
+        let session = LoopbackAuthorizationSession::bind(creds, endpoints)
+            .await
+            .expect("bind session");
+        let redirect = Url::parse(session.redirect_uri()).expect("redirect");
+        let base = format!("http://127.0.0.1:{}", redirect.port().expect("port"));
+        let handle =
+            tokio::spawn(async move { session.wait_for_callback(Duration::from_secs(5)).await });
+        let _ = send_raw_get(&Url::parse(&format!("{base}/callback?{query}")).expect("cb")).await;
+        handle.await.expect("join")
+    }
+
     #[tokio::test]
-    async fn loopback_session_ignores_favicon_and_validates_code_state_and_errors() {
+    async fn loopback_session_ignores_favicon_and_returns_valid_code() {
         let creds = sample_credentials();
         let endpoints = GoogleOAuthEndpoints::default();
         let session = LoopbackAuthorizationSession::bind(&creds, &endpoints)
@@ -1817,50 +1812,27 @@ mod tests {
         assert!(ok_html.contains("erfolgreich"));
         let cb = handle.await.expect("join").expect("callback ok");
         assert_eq!(cb.code, "auth-code-42");
+    }
 
-        // Falsches state wird abgewiesen.
-        let session_bad = LoopbackAuthorizationSession::bind(&creds, &endpoints)
-            .await
-            .expect("bind bad");
-        let bad_redir = Url::parse(session_bad.redirect_uri()).expect("redirect");
-        let bad_base = format!("http://127.0.0.1:{}", bad_redir.port().expect("port"));
-        let h_bad =
-            tokio::spawn(
-                async move { session_bad.wait_for_callback(Duration::from_secs(5)).await },
-            );
-        let _ = send_raw_get(
-            &Url::parse(&format!("{bad_base}/callback?code=x&state=wrong")).expect("bad cb"),
-        )
-        .await;
+    #[tokio::test]
+    async fn loopback_session_rejects_state_mismatch_denied_and_timeout() {
+        let creds = sample_credentials();
+        let endpoints = GoogleOAuthEndpoints::default();
+
         assert!(matches!(
-            h_bad.await.expect("join"),
+            send_callback_to_session(&creds, &endpoints, "code=x&state=wrong").await,
             Err(GoogleOAuthError::StateMismatch)
         ));
-
-        // error=access_denied
-        let session_denied = LoopbackAuthorizationSession::bind(&creds, &endpoints)
-            .await
-            .expect("bind denied");
-        let den_redir = Url::parse(session_denied.redirect_uri()).expect("redirect");
-        let den_base = format!("http://127.0.0.1:{}", den_redir.port().expect("port"));
-        let h_den = tokio::spawn(async move {
-            session_denied
-                .wait_for_callback(Duration::from_secs(5))
-                .await
-        });
-        let _ = send_raw_get(
-            &Url::parse(&format!(
-                "{den_base}/callback?error=access_denied&error_description=Abbruch"
-            ))
-            .expect("den cb"),
-        )
-        .await;
         assert!(matches!(
-            h_den.await.expect("join"),
+            send_callback_to_session(
+                &creds,
+                &endpoints,
+                "error=access_denied&error_description=Abbruch",
+            )
+            .await,
             Err(GoogleOAuthError::AuthorizationDenied { .. })
         ));
 
-        // Timeout
         let session_to = LoopbackAuthorizationSession::bind(&creds, &endpoints)
             .await
             .expect("bind timeout");
@@ -2013,50 +1985,39 @@ mod tests {
 
     #[test]
     fn oauth_scope_parsing_detection_and_docs_api_url_work() {
-        assert_eq!(
-            GoogleOAuthScope::parse_cli_value("drive.readonly").expect("drive"),
-            GoogleOAuthScope::DriveReadonly
-        );
-        assert_eq!(
-            GoogleOAuthScope::parse_cli_value("DRIVE").expect("DRIVE"),
-            GoogleOAuthScope::DriveReadonly
-        );
-        assert_eq!(
-            GoogleOAuthScope::parse_cli_value(GOOGLE_DRIVE_READONLY_SCOPE).expect("drive url"),
-            GoogleOAuthScope::DriveReadonly
-        );
-        assert_eq!(
-            GoogleOAuthScope::parse_cli_value("documents.readonly").expect("docs"),
-            GoogleOAuthScope::DocumentsReadonly
-        );
-        assert_eq!(
-            GoogleOAuthScope::parse_cli_value("Documents").expect("Docs"),
-            GoogleOAuthScope::DocumentsReadonly
-        );
+        for (raw, expected) in [
+            ("drive.readonly", GoogleOAuthScope::DriveReadonly),
+            ("DRIVE", GoogleOAuthScope::DriveReadonly),
+            (GOOGLE_DRIVE_READONLY_SCOPE, GoogleOAuthScope::DriveReadonly),
+            ("documents.readonly", GoogleOAuthScope::DocumentsReadonly),
+            ("Documents", GoogleOAuthScope::DocumentsReadonly),
+        ] {
+            assert_eq!(GoogleOAuthScope::parse_cli_value(raw).expect(raw), expected);
+        }
         assert_eq!(
             GoogleOAuthScope::from_str(GOOGLE_DOCS_READONLY_SCOPE).expect("docs url"),
             GoogleOAuthScope::DocumentsReadonly
         );
         assert!(GoogleOAuthScope::parse_cli_value("unknown").is_err());
 
-        assert_eq!(
-            GoogleOAuthScope::detect_from_granted_scopes(GOOGLE_DRIVE_READONLY_SCOPE),
-            Some(GoogleOAuthScope::DriveReadonly)
-        );
-        assert_eq!(
-            GoogleOAuthScope::detect_from_granted_scopes(GOOGLE_DOCS_READONLY_SCOPE),
-            Some(GoogleOAuthScope::DocumentsReadonly)
-        );
-        assert_eq!(
-            GoogleOAuthScope::detect_from_granted_scopes(&format!(
-                "{GOOGLE_DRIVE_READONLY_SCOPE} {GOOGLE_DOCS_READONLY_SCOPE}"
-            )),
-            Some(GoogleOAuthScope::DocumentsReadonly)
-        );
-        assert_eq!(
-            GoogleOAuthScope::detect_from_granted_scopes("openid email"),
-            None
-        );
+        let combined = format!("{GOOGLE_DRIVE_READONLY_SCOPE} {GOOGLE_DOCS_READONLY_SCOPE}");
+        for (granted, expected) in [
+            (
+                GOOGLE_DRIVE_READONLY_SCOPE,
+                Some(GoogleOAuthScope::DriveReadonly),
+            ),
+            (
+                GOOGLE_DOCS_READONLY_SCOPE,
+                Some(GoogleOAuthScope::DocumentsReadonly),
+            ),
+            (combined.as_str(), Some(GoogleOAuthScope::DocumentsReadonly)),
+            ("openid email", None),
+        ] {
+            assert_eq!(
+                GoogleOAuthScope::detect_from_granted_scopes(granted),
+                expected
+            );
+        }
 
         let docs_url =
             build_docs_api_url(GOOGLE_DOCS_API_BASE_URL, "doc_ID-123").expect("docs api url");

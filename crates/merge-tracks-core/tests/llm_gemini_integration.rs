@@ -783,11 +783,7 @@ fn api_key_never_appears_in_debug_urls_errors_or_tracing_logs() {
     }
 }
 
-#[tokio::test]
-async fn safety_empty_response_and_invalid_toc_index_return_domain_errors() {
-    let server = MockServer::start().await;
-    let dir = TempDir::new().expect("tempdir");
-    let mp3 = create_temp_mp3(&dir, "track1.mp3");
+async fn mount_active_upload_sessions(server: &MockServer) {
     let upload_1 = format!("{}/upload-session/s1", server.uri());
     let upload_2 = format!("{}/upload-session/s2", server.uri());
 
@@ -798,26 +794,27 @@ async fn safety_empty_response_and_invalid_toc_index_return_domain_errors() {
             ResponseTemplate::new(200).insert_header("x-goog-upload-url", upload_2.as_str()),
         ]))
         .expect(2)
-        .mount(&server)
+        .mount(server)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/upload-session/s1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(file_json(
-            "files/s1",
-            &format!("{}/v1beta/files/s1", server.uri()),
-            "ACTIVE",
-        )))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/upload-session/s2"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(file_json(
-            "files/s2",
-            &format!("{}/v1beta/files/s2", server.uri()),
-            "ACTIVE",
-        )))
-        .mount(&server)
-        .await;
+    for id in ["s1", "s2"] {
+        Mock::given(method("POST"))
+            .and(path(format!("/upload-session/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(file_json(
+                &format!("files/{id}"),
+                &format!("{}/v1beta/files/{id}", server.uri()),
+                "ACTIVE",
+            )))
+            .mount(server)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn safety_empty_response_and_invalid_toc_index_return_domain_errors() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().expect("tempdir");
+    let mp3 = create_temp_mp3(&dir, "track1.mp3");
+    mount_active_upload_sessions(&server).await;
 
     let bad_toc_json = json!({
         "book_title": "Der Antichrist",

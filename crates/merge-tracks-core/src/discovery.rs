@@ -256,20 +256,7 @@ fn validate_explicit_cover(path: &Path) -> Result<PathBuf, DiscoveryError> {
 }
 
 fn read_dir_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, DiscoveryError> {
-    if !dir.exists() {
-        return Err(DiscoveryError::DirectoryNotFound {
-            path: dir.to_path_buf(),
-        });
-    }
-    if !dir.is_dir() {
-        return Err(DiscoveryError::NotADirectory {
-            path: dir.to_path_buf(),
-        });
-    }
-    let read_dir = fs::read_dir(dir).map_err(|source| DiscoveryError::ReadDirectory {
-        path: dir.to_path_buf(),
-        source,
-    })?;
+    let read_dir = open_validated_dir(dir)?;
 
     let mut files = Vec::new();
     for entry in read_dir {
@@ -286,6 +273,23 @@ fn read_dir_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, DiscoveryError> 
         }
     }
     Ok(files)
+}
+
+fn open_validated_dir(dir: &Path) -> Result<fs::ReadDir, DiscoveryError> {
+    if !dir.exists() {
+        return Err(DiscoveryError::DirectoryNotFound {
+            path: dir.to_path_buf(),
+        });
+    }
+    if !dir.is_dir() {
+        return Err(DiscoveryError::NotADirectory {
+            path: dir.to_path_buf(),
+        });
+    }
+    fs::read_dir(dir).map_err(|source| DiscoveryError::ReadDirectory {
+        path: dir.to_path_buf(),
+        source,
+    })
 }
 
 fn collect_tracks(entries: &[(String, PathBuf)]) -> Vec<DiscoveredTrack> {

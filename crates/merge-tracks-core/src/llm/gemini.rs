@@ -458,10 +458,13 @@ impl GeminiAnalyzer {
         let max_attempts = self.config.max_retries.saturating_add(1);
         for attempt in 0..max_attempts {
             let outcome = send_once(&build_request, attempt_timeout, self.api_key.expose()).await;
-            match self
-                .classify_attempt(operation, attempt_timeout, attempt, max_attempts, outcome)
-                .await?
-            {
+            let ctx = RetryAttemptContext {
+                operation,
+                attempt_timeout,
+                attempt,
+                max_attempts,
+            };
+            match self.classify_attempt(ctx, outcome).await? {
                 AttemptAction::Return(response) => return Ok(response),
                 AttemptAction::Retry(delay) => {
                     debug!(
@@ -483,33 +486,30 @@ impl GeminiAnalyzer {
 
     async fn classify_attempt(
         &self,
-        operation: &'static str,
-        attempt_timeout: Duration,
-        attempt: u32,
-        max_attempts: u32,
+        ctx: RetryAttemptContext,
         outcome: SendOutcome,
     ) -> Result<AttemptAction, LlmError> {
-        let can_retry = attempt + 1 < max_attempts;
+        let can_retry = ctx.can_retry();
         match outcome {
-            SendOutcome::Response(response) => {
-                self.classify_response(operation, attempt, max_attempts, can_retry, response)
-                    .await
-            }
+            SendOutcome::Response(response) => self.classify_response(ctx, response).await,
             SendOutcome::Timeout => {
                 if can_retry {
-                    Ok(AttemptAction::Retry(self.backoff_for_attempt(attempt)))
+                    Ok(AttemptAction::Retry(self.backoff_for_attempt(ctx.attempt)))
                 } else {
                     Err(LlmError::Timeout {
-                        operation,
-                        timeout_secs: attempt_timeout.as_secs(),
+                        operation: ctx.operation,
+                        timeout_secs: ctx.attempt_timeout.as_secs(),
                     })
                 }
             }
             SendOutcome::Transport { reason, retryable } => {
                 if retryable && can_retry {
-                    Ok(AttemptAction::Retry(self.backoff_for_attempt(attempt)))
+                    Ok(AttemptAction::Retry(self.backoff_for_attempt(ctx.attempt)))
                 } else {
-                    Err(LlmError::HttpTransport { operation, reason })
+                    Err(LlmError::HttpTransport {
+                        operation: ctx.operation,
+                        reason,
+                    })
                 }
             }
         }
@@ -517,12 +517,10 @@ impl GeminiAnalyzer {
 
     async fn classify_response(
         &self,
-        operation: &'static str,
-        attempt: u32,
-        max_attempts: u32,
-        can_retry: bool,
+        ctx: RetryAttemptContext,
         response: Response,
     ) -> Result<AttemptAction, LlmError> {
+        let can_retry = ctx.can_retry();
         let status = response.status();
         if status.is_success() {
             return Ok(AttemptAction::Return(response));
@@ -533,23 +531,23 @@ impl GeminiAnalyzer {
             if can_retry {
                 let delay = retry_after
                     .map(|d| d.min(self.config.max_backoff))
-                    .unwrap_or_else(|| self.backoff_for_attempt(attempt));
+                    .unwrap_or_else(|| self.backoff_for_attempt(ctx.attempt));
                 return Ok(AttemptAction::Retry(delay));
             }
             return Err(LlmError::RateLimited {
-                operation,
-                attempts: max_attempts,
+                operation: ctx.operation,
+                attempts: ctx.max_attempts,
                 message,
             });
         }
         if status.is_server_error() && can_retry {
             let delay = retry_after
                 .map(|d| d.min(self.config.max_backoff))
-                .unwrap_or_else(|| self.backoff_for_attempt(attempt));
+                .unwrap_or_else(|| self.backoff_for_attempt(ctx.attempt));
             return Ok(AttemptAction::Retry(delay));
         }
         Err(LlmError::ApiHttpStatus {
-            operation,
+            operation: ctx.operation,
             status: status.as_u16(),
             message,
         })
@@ -618,14 +616,13 @@ impl UploadedFilesGuard {
 
     async fn cleanup(&mut self) {
         let pending = std::mem::take(&mut self.files);
-        delete_files_reverse(
-            &self.client,
-            &self.api_key,
-            &self.base_origin,
-            self.request_timeout,
-            pending,
-        )
-        .await;
+        let ctx = FileDeleteContext {
+            client: &self.client,
+            api_key: &self.api_key,
+            base_origin: &self.base_origin,
+            request_timeout: self.request_timeout,
+        };
+        delete_files_reverse(&ctx, pending).await;
     }
 }
 
@@ -647,57 +644,92 @@ impl Drop for UploadedFilesGuard {
         let base_origin = self.base_origin.clone();
         let request_timeout = self.request_timeout;
         handle.spawn(async move {
-            delete_files_reverse(&client, &api_key, &base_origin, request_timeout, pending).await;
+            let ctx = FileDeleteContext {
+                client: &client,
+                api_key: &api_key,
+                base_origin: &base_origin,
+                request_timeout,
+            };
+            delete_files_reverse(&ctx, pending).await;
         });
     }
 }
 
-async fn delete_files_reverse(
-    client: &Client,
-    api_key: &ApiKey,
-    base_origin: &str,
+struct FileDeleteContext<'a> {
+    client: &'a Client,
+    api_key: &'a ApiKey,
+    base_origin: &'a str,
     request_timeout: Duration,
-    files: Vec<String>,
-) {
+}
+
+async fn delete_files_reverse(ctx: &FileDeleteContext<'_>, files: Vec<String>) {
     for file_name in files.into_iter().rev() {
-        let url = format!("{base_origin}/{GEMINI_API_VERSION}/{file_name}");
-        let result = timeout(
-            request_timeout,
-            client
-                .delete(&url)
-                .header(API_KEY_HEADER, api_key.expose())
-                .send(),
-        )
-        .await;
-        match result {
-            Ok(Ok(response)) if response.status().is_success() => {
-                debug!(file_name = %file_name, "Hochgeladene Gemini-Datei gelöscht");
-            }
-            Ok(Ok(response)) if response.status() == StatusCode::NOT_FOUND => {
-                debug!(file_name = %file_name, "Gemini-Datei war bereits gelöscht (HTTP 404)");
-            }
-            Ok(Ok(response)) => {
-                warn!(
-                    file_name = %file_name,
-                    status = response.status().as_u16(),
-                    "Löschen der hochgeladenen Gemini-Datei fehlgeschlagen"
-                );
-            }
-            Ok(Err(err)) => {
-                let reason = redact_secret(&err.to_string(), api_key.expose());
-                warn!(
-                    file_name = %file_name,
-                    reason = %reason,
-                    "Transportfehler beim Löschen der Gemini-Datei"
-                );
-            }
-            Err(_) => {
-                warn!(
-                    file_name = %file_name,
-                    "Timeout beim Löschen der hochgeladenen Gemini-Datei"
-                );
-            }
+        delete_single_file(ctx, &file_name).await;
+    }
+}
+
+async fn delete_single_file(ctx: &FileDeleteContext<'_>, file_name: &str) {
+    let url = format!("{}/{GEMINI_API_VERSION}/{file_name}", ctx.base_origin);
+    let result = timeout(
+        ctx.request_timeout,
+        ctx.client
+            .delete(&url)
+            .header(API_KEY_HEADER, ctx.api_key.expose())
+            .send(),
+    )
+    .await;
+    log_delete_outcome(file_name, ctx.api_key.expose(), result);
+}
+
+fn log_delete_outcome(
+    file_name: &str,
+    secret: &str,
+    result: Result<Result<Response, reqwest::Error>, tokio::time::error::Elapsed>,
+) {
+    match result {
+        Ok(Ok(response)) => log_delete_response_status(file_name, response.status()),
+        Ok(Err(err)) => {
+            let reason = redact_secret(&err.to_string(), secret);
+            warn!(
+                file_name = %file_name,
+                reason = %reason,
+                "Transportfehler beim Löschen der Gemini-Datei"
+            );
         }
+        Err(_) => {
+            warn!(
+                file_name = %file_name,
+                "Timeout beim Löschen der hochgeladenen Gemini-Datei"
+            );
+        }
+    }
+}
+
+fn log_delete_response_status(file_name: &str, status: StatusCode) {
+    if status.is_success() {
+        debug!(file_name = %file_name, "Hochgeladene Gemini-Datei gelöscht");
+    } else if status == StatusCode::NOT_FOUND {
+        debug!(file_name = %file_name, "Gemini-Datei war bereits gelöscht (HTTP 404)");
+    } else {
+        warn!(
+            file_name = %file_name,
+            status = status.as_u16(),
+            "Löschen der hochgeladenen Gemini-Datei fehlgeschlagen"
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RetryAttemptContext {
+    operation: &'static str,
+    attempt_timeout: Duration,
+    attempt: u32,
+    max_attempts: u32,
+}
+
+impl RetryAttemptContext {
+    const fn can_retry(self) -> bool {
+        self.attempt + 1 < self.max_attempts
     }
 }
 

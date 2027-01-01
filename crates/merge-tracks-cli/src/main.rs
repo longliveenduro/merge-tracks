@@ -202,8 +202,13 @@ where
         return finish_from_plan_dry_run(cli.export_plan.as_deref(), &state, io.stdout);
     }
     if cli.review {
-        return run_from_plan_review(cli, state, &default_dir, user_config, export_options, io)
-            .await;
+        let ctx = FromPlanReviewCtx {
+            state,
+            default_dir: &default_dir,
+            user_config,
+            export_options,
+        };
+        return run_from_plan_review(cli, ctx, io).await;
     }
     finish_from_plan_direct(cli.export_plan.as_deref(), state, export_options, io).await
 }
@@ -217,12 +222,16 @@ fn finish_from_plan_dry_run<W: Write>(
     write_dry_run_notice(stdout)
 }
 
-async fn run_from_plan_review<R, W1, W2>(
-    cli: &Cli,
+struct FromPlanReviewCtx<'a> {
     state: ValidatedPlanState,
-    default_dir: &Path,
+    default_dir: &'a Path,
     user_config: UserConfigSource,
     export_options: ExportOptions,
+}
+
+async fn run_from_plan_review<R, W1, W2>(
+    cli: &Cli,
+    ctx: FromPlanReviewCtx<'_>,
     io: &mut CliIo<'_, R, W1, W2>,
 ) -> Result<()>
 where
@@ -230,16 +239,20 @@ where
     W1: Write,
     W2: Write,
 {
-    let config = load_pipeline_config(Some(default_dir), &user_config, ConfigOverrides::default())?;
+    let config = load_pipeline_config(
+        Some(ctx.default_dir),
+        &ctx.user_config,
+        ConfigOverrides::default(),
+    )?;
     let dispatch = ReviewDispatch {
-        initial_state: state,
-        default_output_dir: default_dir,
+        initial_state: ctx.state,
+        default_output_dir: ctx.default_dir,
         config,
         warnings: &[],
         llm_notes: &[],
         transcript_label: None,
     };
-    run_interactive_review_and_export(cli, dispatch, export_options, io).await
+    run_interactive_review_and_export(cli, dispatch, ctx.export_options, io).await
 }
 
 async fn finish_from_plan_direct<R, W1, W2>(
@@ -479,15 +492,13 @@ where
         use_color,
     };
     let decision = run_review_session(session_input, io.reader, io.stdout, io.editor)?;
-    finalize_reviewed_export(
-        cli.export_plan.as_deref(),
-        decision,
-        &initial_snapshot,
+    let export_ctx = ReviewedExportCtx {
+        export_path: cli.export_plan.as_deref(),
+        initial_snapshot: &initial_snapshot,
         config,
         export_options,
-        io,
-    )
-    .await
+    };
+    finalize_reviewed_export(decision, export_ctx, io).await
 }
 
 fn print_initial_review_and_save<W: Write>(
@@ -511,12 +522,16 @@ fn print_initial_review_and_save<W: Write>(
     maybe_export_plan(export_path, &dispatch.initial_state.plan, stdout)
 }
 
-async fn finalize_reviewed_export<R, W1, W2>(
-    export_path: Option<&Path>,
-    decision: ReviewDecision,
-    initial_snapshot: &MergePlan,
+struct ReviewedExportCtx<'a> {
+    export_path: Option<&'a Path>,
+    initial_snapshot: &'a MergePlan,
     config: Config,
     export_options: ExportOptions,
+}
+
+async fn finalize_reviewed_export<R, W1, W2>(
+    decision: ReviewDecision,
+    ctx: ReviewedExportCtx<'_>,
     io: &mut CliIo<'_, R, W1, W2>,
 ) -> Result<()>
 where
@@ -527,14 +542,14 @@ where
     let ReviewDecision::Export(final_state) = decision else {
         return Ok(());
     };
-    if &final_state.plan != initial_snapshot {
-        maybe_export_plan(export_path, &final_state.plan, io.stdout)?;
+    if &final_state.plan != ctx.initial_snapshot {
+        maybe_export_plan(ctx.export_path, &final_state.plan, io.stdout)?;
     }
     let export_req = RunExportRequest {
         plan: final_state.plan,
         output_path: final_state.output_path,
-        config,
-        export_options,
+        config: ctx.config,
+        export_options: ctx.export_options,
         split_validation_mode: SplitValidationMode::AllowLowConfidence,
     };
     execute_export(&export_req, io.stdout, io.stderr).await
@@ -764,6 +779,7 @@ mod tests {
         let out_file = dir.path().join("reviewed.mp3");
         let plan_path = dir.path().join("reviewed-plan.json");
         let mock = MockLlmAnalyzer::deterministic();
+        let mut editor = MockEditor { new_title: None };
 
         let cli = Cli::parse_from([
             "merge-tracks",
@@ -774,31 +790,15 @@ mod tests {
             "--export-plan",
             plan_path.to_str().expect("utf-8"),
         ]);
-        let mut reader = Cursor::new(b"p\n3\nGepruefter Titel\n\n\n\n\n\n\nz\nj\n");
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut editor = MockEditor { new_title: None };
-        let store = InMemoryApiKeyStore::empty();
-        let oauth_store = InMemoryGoogleOAuthStore::empty();
-        let mut prompt = MockPrompt {
-            secret: String::new(),
-        };
-        let mut browser = NoopBrowserOpener;
-        let mut cli_io = CliIo {
-            reader: &mut reader,
-            stdout: &mut stdout,
-            stderr: &mut stderr,
-            stdin_is_tty: true,
-            stdout_is_tty: false,
-            editor: &mut editor,
-            api_key_store: &store,
-            google_oauth_store: &oauth_store,
-            secret_prompt: &mut prompt,
-            browser_opener: &mut browser,
-        };
-        run_cli_with_io(&cli, Some(&mock), UserConfigSource::Disabled, &mut cli_io)
-            .await
-            .expect("interactive export should succeed");
+        run_test_cli(
+            &cli,
+            Some(&mock),
+            b"p\n3\nGepruefter Titel\n\n\n\n\n\n\nz\nj\n",
+            true,
+            &mut editor,
+        )
+        .await
+        .expect("interactive export should succeed");
         assert!(out_file.is_file());
         let saved = load_merge_plan(&plan_path).expect("saved plan updated");
         assert_eq!(saved.metadata.title, "Gepruefter Titel");
@@ -811,29 +811,9 @@ mod tests {
             "--output",
             canceled_out.to_str().expect("utf-8"),
         ]);
-        let mut reader2 = Cursor::new(b"a\n");
-        let mut stdout2 = Vec::new();
-        let mut stderr2 = Vec::new();
-        let mut cli_io2 = CliIo {
-            reader: &mut reader2,
-            stdout: &mut stdout2,
-            stderr: &mut stderr2,
-            stdin_is_tty: true,
-            stdout_is_tty: false,
-            editor: &mut editor,
-            api_key_store: &store,
-            google_oauth_store: &oauth_store,
-            secret_prompt: &mut prompt,
-            browser_opener: &mut browser,
-        };
-        run_cli_with_io(
-            &cancel_cli,
-            Some(&mock),
-            UserConfigSource::Disabled,
-            &mut cli_io2,
-        )
-        .await
-        .expect("cancel returns ok");
+        run_test_cli(&cancel_cli, Some(&mock), b"a\n", true, &mut editor)
+            .await
+            .expect("cancel returns ok");
         assert!(!canceled_out.exists());
     }
 

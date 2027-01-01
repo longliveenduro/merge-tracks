@@ -1124,7 +1124,7 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
-    fn make_real_state(dir: &Path) -> ReviewState {
+    fn make_real_tracks_and_cover(dir: &Path) -> (Vec<TrackInfo>, PathBuf) {
         let t1 = dir.join("track1.mp3");
         let t2 = dir.join("track2.mp3");
         let cover = dir.join("cover.png");
@@ -1157,6 +1157,11 @@ mod tests {
                 silence_intervals: vec![SilenceInterval::from_bounds(0.0, 0.3).expect("s_start")],
             },
         ];
+        (tracks, cover)
+    }
+
+    fn make_real_state(dir: &Path) -> ReviewState {
+        let (tracks, cover) = make_real_tracks_and_cover(dir);
         let metadata = AudioMetadata {
             title: "Kapitel 1".to_owned(),
             album: "Buch".to_owned(),

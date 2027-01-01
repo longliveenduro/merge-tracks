@@ -292,8 +292,52 @@ pub enum SplitRejectionReason {
     },
 }
 
+impl SplitRejectionReason {
+    fn fmt_bounds_or_conflict(&self, f: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        match self {
+            Self::OutOfBounds {
+                timestamp_sec,
+                track_duration_sec,
+            } => Some(write!(
+                f,
+                "Zeitstempel {timestamp_sec:.3} s liegt außerhalb [0.000 s, {track_duration_sec:.3} s]"
+            )),
+            Self::TooCloseToBoundary {
+                timestamp_sec,
+                track_duration_sec,
+                min_edge_distance_sec,
+            } => Some(write!(
+                f,
+                "Zeitstempel {timestamp_sec:.3} s liegt zu nah am Track-Rand (Dauer {track_duration_sec:.3} s, Mindestabstand {min_edge_distance_sec:.3} s)"
+            )),
+            Self::DuplicateSilenceInterval {
+                snapped_timestamp_sec,
+                existing_timestamp_sec,
+                silence_start_sec,
+                silence_end_sec,
+            } => Some(write!(
+                f,
+                "Split bei {snapped_timestamp_sec:.3} s kollidiert mit Split bei {existing_timestamp_sec:.3} s im selben/überlappenden Stille-Tal [{silence_start_sec:.3} s, {silence_end_sec:.3} s]"
+            )),
+            Self::TooCloseToExistingSplit {
+                snapped_timestamp_sec,
+                existing_timestamp_sec,
+                distance_sec,
+                min_split_distance_sec,
+            } => Some(write!(
+                f,
+                "Split bei {snapped_timestamp_sec:.3} s liegt nur {distance_sec:.3} s entfernt von Split bei {existing_timestamp_sec:.3} s (Mindestabstand {min_split_distance_sec:.3} s)"
+            )),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for SplitRejectionReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(result) = self.fmt_bounds_or_conflict(f) {
+            return result;
+        }
         match self {
             Self::UnknownTrack { track_index } => {
                 write!(f, "Unbekannter Track-Index {track_index}")
@@ -307,43 +351,16 @@ impl fmt::Display for SplitRejectionReason {
                     "Track hat keine nutzbare Dauer ({track_duration_sec:.3} s)"
                 )
             }
-            Self::OutOfBounds {
-                timestamp_sec,
-                track_duration_sec,
-            } => write!(
-                f,
-                "Zeitstempel {timestamp_sec:.3} s liegt außerhalb [0.000 s, {track_duration_sec:.3} s]"
-            ),
-            Self::TooCloseToBoundary {
-                timestamp_sec,
-                track_duration_sec,
-                min_edge_distance_sec,
-            } => write!(
-                f,
-                "Zeitstempel {timestamp_sec:.3} s liegt zu nah am Track-Rand (Dauer {track_duration_sec:.3} s, Mindestabstand {min_edge_distance_sec:.3} s)"
-            ),
             Self::InvalidPauseDuration { pause_duration_sec } => write!(
                 f,
                 "Pausendauer {pause_duration_sec} s muss endlich und größer als 0 sein"
             ),
-            Self::DuplicateSilenceInterval {
-                snapped_timestamp_sec,
-                existing_timestamp_sec,
-                silence_start_sec,
-                silence_end_sec,
-            } => write!(
-                f,
-                "Split bei {snapped_timestamp_sec:.3} s kollidiert mit Split bei {existing_timestamp_sec:.3} s im selben/überlappenden Stille-Tal [{silence_start_sec:.3} s, {silence_end_sec:.3} s]"
-            ),
-            Self::TooCloseToExistingSplit {
-                snapped_timestamp_sec,
-                existing_timestamp_sec,
-                distance_sec,
-                min_split_distance_sec,
-            } => write!(
-                f,
-                "Split bei {snapped_timestamp_sec:.3} s liegt nur {distance_sec:.3} s entfernt von Split bei {existing_timestamp_sec:.3} s (Mindestabstand {min_split_distance_sec:.3} s)"
-            ),
+            Self::OutOfBounds { .. }
+            | Self::TooCloseToBoundary { .. }
+            | Self::DuplicateSilenceInterval { .. }
+            | Self::TooCloseToExistingSplit { .. } => {
+                unreachable!("handled in fmt_bounds_or_conflict")
+            }
         }
     }
 }
@@ -746,11 +763,12 @@ pub fn validate_merge_plan_splits(
     let mut issues = Vec::new();
     let mut by_track: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
 
+    let ctx = SplitValidationCtx { config, mode };
     for (split_index, split) in plan.internal_splits.iter().enumerate() {
         let Some(track) = track_map.get(&split.track_index) else {
             continue;
         };
-        collect_split_issues(split_index, split, track, config, mode, &mut issues);
+        collect_split_issues(split_index, split, track, ctx, &mut issues);
         by_track
             .entry(split.track_index)
             .or_default()
@@ -1227,14 +1245,20 @@ fn is_pause_in_range(pause_sec: f64, config: &SnapperConfig) -> bool {
     pause_sec <= config.max_pause_sec + EPSILON_SEC
 }
 
+#[derive(Clone, Copy)]
+struct SplitValidationCtx<'a> {
+    config: &'a SnapperConfig,
+    mode: SplitValidationMode,
+}
+
 fn collect_split_issues(
     split_index: usize,
     split: &InternalSplit,
     track: &TrackInfo,
-    config: &SnapperConfig,
-    mode: SplitValidationMode,
+    ctx: SplitValidationCtx<'_>,
     issues: &mut Vec<PlanValidationIssue>,
 ) {
+    let config = ctx.config;
     if split.llm_timestamp_sec > track.duration_sec + EPSILON_SEC {
         issues.push(PlanValidationIssue::LlmTimestampOutOfBounds {
             split_index,
@@ -1264,7 +1288,7 @@ fn collect_split_issues(
             max_pause_sec: config.max_pause_sec,
         });
     }
-    if mode == SplitValidationMode::RejectLowConfidence && split.confidence == Confidence::Low {
+    if ctx.mode == SplitValidationMode::RejectLowConfidence && split.confidence == Confidence::Low {
         issues.push(PlanValidationIssue::UnverifiedLowConfidence {
             split_index,
             track_index: split.track_index,
@@ -1720,9 +1744,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn apply_and_validate_merge_plan_enforce_all_invariants() {
-        let cfg = SnapperConfig::default();
+    fn build_applied_sample_plan(cfg: &SnapperConfig) -> (MergePlan, SnapResult) {
         let tracks = vec![
             track(1, 30.0, vec![silence(5.0, 6.0)]),
             track(2, 25.0, Vec::new()),
@@ -1737,8 +1759,14 @@ mod tests {
             SplitProposal::new(1, 5.4, 2.0),
             SplitProposal::new(2, 10.0, 1.5),
         ];
+        let res = apply_to_merge_plan(&mut plan, &proposals, cfg).expect("apply");
+        (plan, res)
+    }
 
-        let res = apply_to_merge_plan(&mut plan, &proposals, &cfg).expect("apply");
+    #[test]
+    fn apply_to_merge_plan_clamps_pauses_and_strict_mode_blocks_low_confidence() {
+        let cfg = SnapperConfig::default();
+        let (plan, res) = build_applied_sample_plan(&cfg);
         assert_eq!(plan.internal_splits.len(), 2);
         assert!(approx_eq(plan.between_track_pauses[0].duration_sec, 1.5));
         assert!(
@@ -1746,7 +1774,6 @@ mod tests {
                 .iter()
                 .any(|w| matches!(w, SnapWarning::BetweenTrackPauseClamped { .. }))
         );
-
         assert!(
             validate_merge_plan_splits(&plan, &cfg, SplitValidationMode::AllowLowConfidence)
                 .is_ok()
@@ -1759,8 +1786,12 @@ mod tests {
             SnapperError::PlanValidationFailed { ref issues }
                 if issues.iter().any(|i| matches!(i, PlanValidationIssue::UnverifiedLowConfidence { .. }))
         ));
+    }
 
-        // Mehrere Verstöße gleichzeitig melden.
+    #[test]
+    fn validate_merge_plan_splits_reports_all_invariant_violations() {
+        let cfg = SnapperConfig::default();
+        let (mut plan, _) = build_applied_sample_plan(&cfg);
         plan.internal_splits[0].llm_timestamp_sec = 40.0;
         plan.internal_splits[0].snapped_timestamp_sec = 0.05;
         plan.internal_splits[0].pause_duration_sec = 9.0;

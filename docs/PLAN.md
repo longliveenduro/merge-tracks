@@ -358,4 +358,4 @@ Da das Repository in der Planungsphase noch keinen Produktivcode enthält, exist
 - **Zyklomatische Komplexität:** `lizard` auf `crates/` mit Start-Grenzwert **CCN ≤ 10** (nach Refactorings in Folgetickets schrittweise verschärfbar)
 - **Testabdeckung:** `cargo llvm-cov` zur Verfolgung der Coverage im `merge-tracks-core`
 
-Sobald ein Refactoring in späteren PRs die tatsächliche maximale Komplexität senkt, werden die Schwellenwerte in `clippy.toml` bzw. dem `lizard`-Check gezielt nachgezogen.
+Sobald ein Refactoring in späteren PRs die tatsächliche maximale Komplexität senkt, werden die Schwellenwerte in `clippy.toml` bzw. dem `lizard`-Check gezielt nachgezogen. *(Stand Issue #71: aktive Schwellenwerte auf `lizard CCN <= 7` sowie `clippy.toml` `cognitive-complexity-threshold = 13`, `too-many-lines-threshold = 70`, `too-many-arguments-threshold = 5` verschärft.)*

@@ -220,6 +220,27 @@ fn version_flag_prints_app_name_and_workspace_version() {
     }
 }
 
+fn assert_exported_chapter58_mp3(output_mp3: &Path) {
+    let probe = ffprobe_json(output_mp3);
+    let duration: f64 = probe["format"]["duration"]
+        .as_str()
+        .expect("duration")
+        .parse()
+        .expect("f64");
+    assert!(
+        (duration - 5.0).abs() < 0.35,
+        "unexpected duration: {duration}"
+    );
+    assert_eq!(probe["format"]["tags"]["track"], "59");
+    assert_eq!(probe["format"]["tags"]["title"], "Kapitel 58");
+    let has_cover = probe["streams"]
+        .as_array()
+        .expect("streams")
+        .iter()
+        .any(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] == 1);
+    assert!(has_cover, "expected attached cover");
+}
+
 #[test]
 fn from_plan_dry_run_and_export_and_overwrite_protection() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -260,25 +281,7 @@ fn from_plan_dry_run_and_export_and_overwrite_protection() {
         .expect("run from-plan export");
     assert!(export.status.success(), "stderr: {}", stderr_str(&export));
     assert!(output_mp3.is_file());
-
-    let probe = ffprobe_json(&output_mp3);
-    let duration: f64 = probe["format"]["duration"]
-        .as_str()
-        .expect("duration")
-        .parse()
-        .expect("f64");
-    assert!(
-        (duration - 5.0).abs() < 0.35,
-        "unexpected duration: {duration}"
-    );
-    assert_eq!(probe["format"]["tags"]["track"], "59");
-    assert_eq!(probe["format"]["tags"]["title"], "Kapitel 58");
-    let has_cover = probe["streams"]
-        .as_array()
-        .expect("streams")
-        .iter()
-        .any(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] == 1);
-    assert!(has_cover, "expected attached cover");
+    assert_exported_chapter58_mp3(&output_mp3);
 
     // 3. Überschreibschutz ohne --overwrite.
     let blocked = cli_cmd(&home, &xdg)

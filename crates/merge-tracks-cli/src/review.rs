@@ -1858,21 +1858,28 @@ mod tests {
 
         let plain = format_review_summary(&ctx, false);
         assert!(!plain.contains("\x1b["));
-        assert!(plain.contains("=== Merge-Plan (Review) ==="));
-        assert!(plain.contains("track1.mp3"));
-        assert!(plain.contains("track2.mp3"));
-        assert!(plain.contains("Nach Track 1"));
-        assert!(plain.contains("Anker: \"Vorher.\" | \"Nachher.\""));
-        assert!(plain.contains("[! NIEDRIG !]"));
-        assert!(plain.contains("WARNUNG: Kein Stille-Tal"));
-        assert!(plain.contains("WARNUNG: [Track-Erkennung] Lücke erkannt"));
-        assert!(plain.contains("Kapitel 58.mp3"));
-        assert!(plain.contains("ffmpeg"));
+        for needle in [
+            "=== Merge-Plan (Review) ===",
+            "track1.mp3",
+            "track2.mp3",
+            "Nach Track 1",
+            "Anker: \"Vorher.\" | \"Nachher.\"",
+            "[! NIEDRIG !]",
+            "WARNUNG: Kein Stille-Tal",
+            "WARNUNG: [Track-Erkennung] Lücke erkannt",
+            "Kapitel 58.mp3",
+            "ffmpeg",
+        ] {
+            assert!(plain.contains(needle), "missing {needle:?} in:\n{plain}");
+        }
 
         let colored = format_review_summary(&ctx, true);
-        assert!(colored.contains("\x1b[1;31m"));
-        assert!(colored.contains("\x1b[1;33m"));
-        assert!(colored.contains(ANSI_RESET));
+        for needle in ["\x1b[1;31m", "\x1b[1;33m", ANSI_RESET] {
+            assert!(
+                colored.contains(needle),
+                "missing {needle:?} in:\n{colored}"
+            );
+        }
     }
 
     #[test]
@@ -1950,88 +1957,58 @@ mod tests {
         assert!(revalidate_plan(dup_pause, &ctx).is_err());
     }
 
+    fn run_sample_review(
+        dir: &Path,
+        cfg: &Config,
+        export_opts: &ExportOptions,
+        input: &[u8],
+    ) -> (ReviewDecision, String) {
+        let mut editor = ScriptedEditor::new(Vec::new());
+        let mut reader = Cursor::new(input);
+        let mut writer = Vec::new();
+        let decision = run_review_session(
+            ReviewSessionInput {
+                initial_state: build_state(sample_plan(), dir, cfg),
+                validation: ValidationContext {
+                    default_output_dir: dir,
+                    output_override: None,
+                    config: cfg,
+                    export_options: export_opts,
+                },
+                warnings: &[],
+                llm_notes: &[],
+                transcript_label: None,
+                use_color: false,
+            },
+            &mut reader,
+            &mut writer,
+            &mut editor,
+        )
+        .expect("review session ok");
+        (decision, String::from_utf8(writer).expect("utf-8"))
+    }
+
     #[test]
     fn review_session_handles_export_cancel_eof_and_save() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = test_config();
         let export_opts = ExportOptions::default();
         let plan_save_path = dir.path().join("saved.json");
-        let mut editor = ScriptedEditor::new(Vec::new());
 
         // Invalid input -> save -> export
         let input_str = format!("x\ns\n{}\nj\n", plan_save_path.display());
-        let mut reader = Cursor::new(input_str.as_bytes());
-        let mut writer = Vec::new();
-        let decision = run_review_session(
-            ReviewSessionInput {
-                initial_state: build_state(sample_plan(), dir.path(), &cfg),
-                validation: ValidationContext {
-                    default_output_dir: dir.path(),
-                    output_override: None,
-                    config: &cfg,
-                    export_options: &export_opts,
-                },
-                warnings: &[],
-                llm_notes: &[],
-                transcript_label: None,
-                use_color: false,
-            },
-            &mut reader,
-            &mut writer,
-            &mut editor,
-        )
-        .expect("session ok");
+        let (decision, text) =
+            run_sample_review(dir.path(), &cfg, &export_opts, input_str.as_bytes());
         assert!(matches!(decision, ReviewDecision::Export(_)));
         assert!(plan_save_path.is_file());
-        let text = String::from_utf8(writer).expect("utf-8");
         assert!(text.contains("Unbekannte Auswahl 'x'"));
 
         // Explicit cancel
-        let mut reader = Cursor::new(b"a\n");
-        let mut writer = Vec::new();
-        let cancel = run_review_session(
-            ReviewSessionInput {
-                initial_state: build_state(sample_plan(), dir.path(), &cfg),
-                validation: ValidationContext {
-                    default_output_dir: dir.path(),
-                    output_override: None,
-                    config: &cfg,
-                    export_options: &export_opts,
-                },
-                warnings: &[],
-                llm_notes: &[],
-                transcript_label: None,
-                use_color: false,
-            },
-            &mut reader,
-            &mut writer,
-            &mut editor,
-        )
-        .expect("cancel ok");
+        let (cancel, _) = run_sample_review(dir.path(), &cfg, &export_opts, b"a\n");
         assert!(matches!(cancel, ReviewDecision::Cancel));
 
         // EOF cancel
-        let mut reader = Cursor::new(b"");
-        let mut writer = Vec::new();
-        let eof = run_review_session(
-            ReviewSessionInput {
-                initial_state: build_state(sample_plan(), dir.path(), &cfg),
-                validation: ValidationContext {
-                    default_output_dir: dir.path(),
-                    output_override: None,
-                    config: &cfg,
-                    export_options: &export_opts,
-                },
-                warnings: &[],
-                llm_notes: &[],
-                transcript_label: None,
-                use_color: false,
-            },
-            &mut reader,
-            &mut writer,
-            &mut editor,
-        )
-        .expect("eof ok");
+        let (eof, _) = run_sample_review(dir.path(), &cfg, &export_opts, b"");
         assert!(matches!(eof, ReviewDecision::Cancel));
     }
 
