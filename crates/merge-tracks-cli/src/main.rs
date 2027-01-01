@@ -17,13 +17,13 @@ use clap::Parser;
 use merge_tracks_core::{
     AnalyzeRequest, ApiKeyStore, Config, ConfigOverrides, ExportOptions, FfmpegCommandSpec,
     GeminiAnalyzer, GeminiConfig, GoogleDocAuth, GoogleOAuthEndpoints, GoogleOAuthStore,
-    LlmAnalyzer, LlmOverrides, MergePlan, PipelineWarning, RunExportRequest, SplitValidationMode,
-    SystemKeyring, TranscriptInput, UserConfigSource, analyze_with_config_with_oauth,
-    export_validated_plan, load_merge_plan, load_pipeline_config, prepare_plan_export,
-    read_env_api_key, read_env_google_oauth_client_credentials, resolve_gemini_api_key,
-    save_merge_plan,
+    LOG_FILE_ONLY_TARGET, LlmAnalyzer, LlmOverrides, MergePlan, PipelineWarning, RunExportRequest,
+    SplitValidationMode, SystemKeyring, TranscriptInput, UserConfigSource,
+    analyze_with_config_with_oauth, export_validated_plan, load_merge_plan, load_pipeline_config,
+    prepare_plan_export, read_env_api_key, read_env_google_oauth_client_credentials,
+    resolve_gemini_api_key, save_merge_plan,
 };
-use tracing::debug;
+use tracing::{debug, error};
 
 use args::{Cli, CliCommand};
 use google_auth_cmd::{
@@ -112,7 +112,12 @@ async fn main() -> Result<()> {
         secret_prompt: &mut secret_prompt,
         browser_opener: &mut browser_opener,
     };
-    run_cli_with_io(&cli, None, UserConfigSource::SystemDefault, &mut cli_io).await
+    let result = run_cli_with_io(&cli, None, UserConfigSource::SystemDefault, &mut cli_io).await;
+    if let Err(err) = &result {
+        // Auf `stderr` meldet `anyhow` den Fehler bereits; hier nur für das Logfile.
+        error!(target: LOG_FILE_ONLY_TARGET, error = %format!("{err:#}"), "Abbruch");
+    }
+    result
 }
 
 /// Führt den CLI-Workflow testbar mit optionalem [`LlmAnalyzer`] und Custom-Streams aus.

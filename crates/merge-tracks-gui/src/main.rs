@@ -14,9 +14,11 @@ mod state;
 mod ui_sections;
 mod worker;
 
+use merge_tracks_core::{console_log_filter, log_file_layer, start_log_session};
 use relm4::RelmApp;
 use relm4::gtk::{glib, prelude::ApplicationExt};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::prelude::*;
 
 /// Eindeutige Application-ID für Wayland/GNOME-Desktop-Integration.
 pub const APP_ID: &str = "io.github.longliveenduro.mergetracks";
@@ -24,10 +26,14 @@ pub const APP_ID: &str = "io.github.longliveenduro.mergetracks";
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("merge_tracks_gui=info,merge_tracks_core=info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+    let console = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
+        .with_filter(console_log_filter(filter));
+    let _ = tracing_subscriber::registry()
+        .with(console)
+        .with(log_file_layer())
         .try_init();
+    start_log_session(about::GUI_BIN_NAME);
 }
 
 fn main() {

@@ -175,7 +175,7 @@ pub(crate) fn write_atomically(path: &Path, content: &str) -> std::io::Result<()
 }
 
 /// Legt fehlende Verzeichnisse nur für den Nutzer lesbar an (XDG-Vorgabe `0700`).
-fn create_private_dirs(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dirs(dir: &Path) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

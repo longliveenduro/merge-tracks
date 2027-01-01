@@ -329,6 +329,7 @@ Der Builder erzeugt für **beliebig viele Tracks (`1..N`)** und **beliebig viele
 ## 5. Sicherheit, Datenschutz & Fehlerbehandlung
 
 - **API-Schlüssel:** Im MVP ausschließlich über Umgebungsvariable `GEMINI_API_KEY`; in M5 optional über **GNOME Keyring / `libsecret`**. Niemals in Git, Config-Defaults oder Logs ausgeben.
+- **Logfile (Issue #70):** `$XDG_STATE_HOME/merge-tracks/logs/merge-tracks.log`, größenrotiert, nur für den Nutzer lesbar, unabhängig von `RUST_LOG`; jeder Datensatz wird vor dem Schreiben redigiert.
 - **Files-API-Hygiene:** Hochgeladene MP3s werden nach der Analyse automatisch gelöscht (inkl. Fehler-/Abbruchpfad); Nutzerhinweis, dass Audioinhalte an die konfigurierte Gemini API übertragen werden.
 - **Keine Command-Injection:** `ffmpeg`/`ffprobe` werden strikt über Argument-Arrays gestartet; Zieldateinamen werden gegen Path-Traversal sanitisiert.
 - **Klare Fehlerbilder:** Präzise Meldungen bei fehlendem `ffmpeg`/`ffprobe` oder fehlendem `libmp3lame`, nicht öffentlich zugänglichem Google Doc (HTTP `401`/`403`/Redirect auf Login), API-Rate-Limits, unplausiblen LLM-Antworten oder bereits existierender Zieldatei ohne `--overwrite`.

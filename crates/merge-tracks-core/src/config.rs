@@ -895,6 +895,19 @@ where
     })
 }
 
+/// Zustandsverzeichnis `$XDG_STATE_HOME/merge-tracks` bzw. `~/.local/state/merge-tracks`.
+pub(crate) fn app_state_dir_with(get_env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    // Relative XDG-Pfade sind laut Spezifikation ungültig und werden ignoriert.
+    let state_home = get_env("XDG_STATE_HOME")
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| {
+            get_env("HOME")
+                .filter(|home| !home.as_os_str().is_empty())
+                .map(|home| home.join(".local/state"))
+        })?;
+    Some(state_home.join(USER_CONFIG_DIR_NAME))
+}
+
 fn apply_opt<T>(target: &mut T, override_val: Option<T>) {
     if let Some(value) = override_val {
         *target = value;

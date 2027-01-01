@@ -882,10 +882,14 @@ fn build_error_box(sender: &ComponentSender<App>) -> (gtk::Box, gtk::Label, gtk:
         .hexpand(true)
         .css_classes(["heading", "error"])
         .build();
+    let log_btn = suffix_button("Log-Ordner öffnen", sender.clone(), || {
+        AppMsg::Action(ActionMsg::Job(JobAction::OpenLogFolder))
+    });
     let close_btn = suffix_button("Schließen", sender.clone(), || {
         AppMsg::Action(ActionMsg::Notice(NoticeMsg::DismissError))
     });
     header.append(&title);
+    header.append(&log_btn);
     header.append(&close_btn);
 
     let detail = gtk::Label::builder()

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ConfigError, USER_CONFIG_DIR_NAME};
+use crate::config::{ConfigError, app_state_dir_with};
 use crate::user_config::{read_optional, write_atomically};
 
 /// Dateiname für die zuletzt verwendeten Eingaben.
@@ -59,19 +59,7 @@ pub fn save_last_inputs(path: &Path, inputs: &LastInputs) -> Result<(), ConfigEr
 }
 
 fn resolve_path_with(get_env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
-    // Relative XDG-Pfade sind laut Spezifikation ungültig und werden ignoriert.
-    let state_home = get_env("XDG_STATE_HOME")
-        .filter(|dir| dir.is_absolute())
-        .or_else(|| {
-            get_env("HOME")
-                .filter(|home| !home.as_os_str().is_empty())
-                .map(|home| home.join(".local/state"))
-        })?;
-    Some(
-        state_home
-            .join(USER_CONFIG_DIR_NAME)
-            .join(LAST_INPUTS_FILENAME),
-    )
+    Some(app_state_dir_with(get_env)?.join(LAST_INPUTS_FILENAME))
 }
 
 #[cfg(test)]

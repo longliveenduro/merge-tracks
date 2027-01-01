@@ -269,13 +269,33 @@ pub fn open_containing_folder(
     file_path: &Path,
     sender: ComponentSender<App>,
 ) {
-    let file = gio::File::for_path(file_path);
-    let launcher = gtk::FileLauncher::new(Some(&file));
+    let title = "Zielordner konnte nicht geöffnet werden";
+    reveal_file(parent, file_path, title, sender);
+}
+
+/// Öffnet den Log-Ordner (mit Vorauswahl der Logdatei) über das native Desktop-Portal.
+pub fn open_log_folder(
+    parent: &adw::ApplicationWindow,
+    log_file: &Path,
+    sender: ComponentSender<App>,
+) {
+    let title = "Log-Ordner konnte nicht geöffnet werden";
+    reveal_file(parent, log_file, title, sender);
+}
+
+fn reveal_file(
+    parent: &adw::ApplicationWindow,
+    file_path: &Path,
+    failure_title: &'static str,
+    sender: ComponentSender<App>,
+) {
+    let path = file_path.display().to_string();
+    let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(file_path)));
     launcher.open_containing_folder(Some(parent), gio::Cancellable::NONE, move |result| {
         if let Err(err) = result {
             sender.input(AppMsg::Action(ActionMsg::Notice(NoticeMsg::Error {
-                title: "Zielordner konnte nicht geöffnet werden".to_owned(),
-                detail: err.to_string(),
+                title: failure_title.to_owned(),
+                detail: format!("{err}\nPfad: {path}"),
             })));
         }
     });
