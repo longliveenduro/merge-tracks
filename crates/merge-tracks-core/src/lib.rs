@@ -13,6 +13,7 @@ pub mod google_oauth;
 pub mod keyring;
 pub mod last_inputs;
 pub mod llm;
+pub mod logging;
 pub mod model;
 pub mod pipeline;
 pub mod preview;
@@ -74,6 +75,10 @@ pub use llm::{
     SuggestedMetadata, chapter_identification_response_schema,
     format_silence_candidates_for_prompt, format_toc_entries_for_prompt,
     format_track_list_for_prompt, merge_suggestion_response_schema,
+};
+pub use logging::{
+    LOG_FILE_ONLY_TARGET, console_log_filter, default_log_path, log_file_layer, redact_log_text,
+    start_log_session,
 };
 pub use model::{
     AudioMetadata, BetweenTrackPause, Confidence, EncodingProfile, InternalSplit,

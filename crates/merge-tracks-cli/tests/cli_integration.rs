@@ -15,6 +15,8 @@ fn cli_cmd(home_dir: &Path, xdg_dir: &Path) -> Command {
     cmd.env("XDG_CONFIG_HOME", xdg_dir);
     cmd.env("XDG_RUNTIME_DIR", xdg_dir);
     cmd.env("XDG_DATA_HOME", xdg_dir);
+    // Logfile und Zustand landen so unterhalb des temporären `HOME`.
+    cmd.env_remove("XDG_STATE_HOME");
     cmd.env(
         "DBUS_SESSION_BUS_ADDRESS",
         "unix:path=/nonexistent/merge-tracks-no-dbus",
@@ -454,4 +456,38 @@ fn google_auth_help_status_and_login_behave_cleanly_without_dbus() {
     let login_err = stderr_str(&login);
     assert!(login_err.contains("System-Keyring"));
     assert!(login_err.contains("lokale .txt-/.md-Datei"));
+}
+
+#[test]
+fn failures_are_written_to_the_logfile_without_secrets() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Zur Laufzeit zusammengesetzt, damit Secret-Scanner nicht anschlagen.
+    let auth_key = format!("AQ.Ab{}", "k".repeat(40));
+    let env_key = "eigenes-format-0123456789";
+    let missing_plan = dir.path().join(format!("{auth_key}_{env_key}.json"));
+
+    let output = cli_cmd(dir.path(), dir.path())
+        .env("GEMINI_API_KEY", env_key)
+        .arg("--from-plan")
+        .arg(&missing_plan)
+        .output()
+        .expect("spawn");
+    assert!(!output.status.success());
+
+    let log_path = dir
+        .path()
+        .join(".local/state/merge-tracks/logs/merge-tracks.log");
+    let log = fs::read_to_string(log_path).expect("logfile");
+    assert!(log.contains("Programmstart"), "{log}");
+    assert!(
+        log.contains("ERROR merge_tracks::logfile: Abbruch"),
+        "{log}"
+    );
+    assert!(log.contains("[REDACTED]"), "{log}");
+    assert!(!log.contains(&auth_key) && !log.contains(env_key), "{log}");
+
+    // Reine Logfile-Einträge erscheinen nicht zusätzlich auf der Konsole.
+    let stderr = stderr_str(&output);
+    assert!(!stderr.contains("Programmstart"), "{stderr}");
+    assert!(!stderr.contains("merge_tracks::logfile"), "{stderr}");
 }

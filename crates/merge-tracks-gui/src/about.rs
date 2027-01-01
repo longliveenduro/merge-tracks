@@ -1,4 +1,4 @@
-//! Versionsanzeige, Primärmenü, `AdwAboutDialog` und `--version`-Startflag für die GUI.
+//! Versionsanzeige, Primärmenü (inkl. Log-Ordner), `AdwAboutDialog` und `--version`-Startflag.
 
 use std::path::Path;
 
@@ -8,13 +8,16 @@ use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk::{self, gio};
 
-use crate::app::{App, AppMsg, DialogMsg};
+use crate::app::{ActionMsg, App, AppMsg, DialogMsg, JobAction};
 
 /// Name des GUI-Binaries für `--version` / `-V`.
 pub const GUI_BIN_NAME: &str = "merge-tracks-gui";
 
 /// Name der Fenster-Aktion für den „Über merge-tracks“-Dialog.
 pub const ACTION_ABOUT: &str = "about";
+
+/// Name der Fenster-Aktion für „Log-Ordner öffnen“.
+pub const ACTION_OPEN_LOG_FOLDER: &str = "open-log-folder";
 
 /// Entwicklername für den `AdwAboutDialog`.
 pub const DEVELOPER_NAME: &str = "Chris Wewerka";
@@ -182,10 +185,14 @@ pub fn collect_runtime_debug_info() -> AboutDebugInfo {
     }
 }
 
-/// Erstellt das GNOME-Primärmenü (`☰`) mit dem Eintrag „Über merge-tracks“.
+/// Erstellt das GNOME-Primärmenü (`☰`) mit „Log-Ordner öffnen“ und „Über merge-tracks“.
 #[must_use]
 pub fn build_primary_menu() -> gio::Menu {
     let menu = gio::Menu::new();
+    menu.append(
+        Some("Log-Ordner öffnen"),
+        Some(&format!("win.{ACTION_OPEN_LOG_FOLDER}")),
+    );
     menu.append(
         Some("Über merge-tracks"),
         Some(&format!("win.{ACTION_ABOUT}")),
@@ -227,13 +234,26 @@ pub fn build_version_footer(sender: &ComponentSender<App>) -> gtk::Box {
     bar
 }
 
-/// Registriert die Fenster-Aktion `win.about` zum Öffnen des `AdwAboutDialog`.
+/// Registriert die Fenster-Aktionen `win.open-log-folder` und `win.about`.
 pub fn register_window_actions(window: &adw::ApplicationWindow, sender: ComponentSender<App>) {
-    let about_action = gio::SimpleAction::new(ACTION_ABOUT, None);
-    about_action.connect_activate(move |_, _| {
-        sender.input(AppMsg::Dialog(DialogMsg::About));
+    add_window_action(window, ACTION_OPEN_LOG_FOLDER, &sender, || {
+        AppMsg::Action(ActionMsg::Job(JobAction::OpenLogFolder))
     });
-    window.add_action(&about_action);
+    add_window_action(window, ACTION_ABOUT, &sender, || {
+        AppMsg::Dialog(DialogMsg::About)
+    });
+}
+
+fn add_window_action(
+    window: &adw::ApplicationWindow,
+    name: &str,
+    sender: &ComponentSender<App>,
+    message: fn() -> AppMsg,
+) {
+    let action = gio::SimpleAction::new(name, None);
+    let sender = sender.clone();
+    action.connect_activate(move |_, _| sender.input(message()));
+    window.add_action(&action);
 }
 
 /// Zeigt den nativen `AdwAboutDialog` mit Version, Lizenz, Links und Debug-Infos an.
@@ -329,6 +349,18 @@ mod tests {
         assert!(REPOSITORY_URL.starts_with("https://github.com/"));
         assert!(ISSUE_URL.ends_with("/issues"));
         assert!(SUPPORT_URL.ends_with("#readme"));
+    }
+
+    #[test]
+    fn primary_menu_offers_log_folder_before_about() {
+        let menu = build_primary_menu();
+        let action = |index| {
+            menu.item_attribute_value(index, gio::MENU_ATTRIBUTE_ACTION, None)
+                .and_then(|value| value.get::<String>())
+        };
+        assert_eq!(menu.n_items(), 2);
+        assert_eq!(action(0).as_deref(), Some("win.open-log-folder"));
+        assert_eq!(action(1).as_deref(), Some("win.about"));
     }
 
     #[test]

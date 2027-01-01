@@ -1,6 +1,8 @@
-//! Strukturierte Logging-Initialisierung über `tracing-subscriber` auf `stderr`.
+//! Strukturierte Logging-Initialisierung auf `stderr` und ins persistente Logfile.
 
+use merge_tracks_core::{console_log_filter, log_file_layer, start_log_session};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::prelude::*;
 
 /// Baut den `EnvFilter` für die gewünschte Verbositätsstufe (respektiert `RUST_LOG`).
 #[must_use]
@@ -12,16 +14,20 @@ pub fn default_filter_directive(verbosity: u8) -> &'static str {
     }
 }
 
-/// Initialisiert das globale `tracing`-Logging auf `stderr` ohne Secret-Ausgaben.
+/// Initialisiert das globale `tracing`-Logging auf `stderr` und ins Logfile.
 pub fn init_tracing(verbosity: u8) {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(default_filter_directive(verbosity)));
-    let _ = tracing_subscriber::fmt()
+    let console = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .with_env_filter(filter)
         .with_target(verbosity > 0)
         .without_time()
+        .with_filter(console_log_filter(filter));
+    let _ = tracing_subscriber::registry()
+        .with(console)
+        .with(log_file_layer())
         .try_init();
+    start_log_session(merge_tracks_core::APP_NAME);
 }
 
 #[cfg(test)]

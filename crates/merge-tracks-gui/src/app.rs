@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use merge_tracks_core::{
     AnalysisOutcome, ApiKey, KeyringAvailability, PreviewOptions, RunExportRequest,
-    SplitValidationMode, UserConfigSource, default_last_inputs_path, load_merge_plan,
-    save_merge_plan,
+    SplitValidationMode, UserConfigSource, default_last_inputs_path, default_log_path,
+    load_merge_plan, redact_log_text, save_merge_plan,
 };
 use relm4::adw;
 use relm4::adw::prelude::*;
@@ -16,6 +16,7 @@ use relm4::gtk::{self, gdk, glib};
 use relm4::{
     Component, ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent, WorkerController,
 };
+use tracing::error;
 
 use crate::about;
 use crate::audio_preview::AudioPreviewPlayer;
@@ -146,6 +147,8 @@ pub enum JobAction {
     OpenOutputFolder(PathBuf),
     /// Öffnet den Zielordner des zuletzt exportierten Kapitels.
     OpenLastOutputFolder,
+    /// Öffnet den Ordner mit dem persistenten Logfile.
+    OpenLogFolder,
     /// Bricht den laufenden Hintergrund-Task sofort ab.
     CancelJob,
 }
@@ -439,6 +442,7 @@ impl SimpleComponent for App {
         model.last_error = restored.problem.clone().or_else(|| {
             config_warning.map(|detail| ("Hinweis zur Konfiguration".to_owned(), detail))
         });
+        log_new_error(None, model.last_error.as_ref());
         model.prompt_error = validate_prompt_live(&model.settings.prompt_template).err();
 
         let primary_menu_button = about::build_primary_menu_button();
@@ -467,6 +471,7 @@ impl SimpleComponent for App {
     }
 
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
+        let shown_error = self.last_error.clone();
         match msg {
             AppMsg::Dialog(dialog_msg) => self.handle_dialog(dialog_msg, sender.clone()),
             AppMsg::Input(input_msg) => self.handle_input(input_msg),
@@ -478,6 +483,7 @@ impl SimpleComponent for App {
             AppMsg::Worker(output) => self.handle_worker_output(output, &sender),
         }
         self.remember_inputs();
+        log_new_error(shown_error.as_ref(), self.last_error.as_ref());
         self.sync_all_sections(&sender);
         self.ensure_pulse_timer();
     }
@@ -716,6 +722,7 @@ impl App {
                 dialogs::open_containing_folder(&self.window, &path, sender);
             }
             JobAction::OpenLastOutputFolder => self.open_last_output_folder(sender),
+            JobAction::OpenLogFolder => self.open_log_folder(sender),
             JobAction::CancelJob => self.cancel_job(),
             _ => {}
         }
@@ -724,6 +731,13 @@ impl App {
     fn open_last_output_folder(&self, sender: ComponentSender<Self>) {
         if let Some(path) = self.last_exported_path.clone() {
             dialogs::open_containing_folder(&self.window, &path, sender);
+        }
+    }
+
+    fn open_log_folder(&self, sender: ComponentSender<Self>) {
+        match default_log_path() {
+            Some(log_file) => dialogs::open_log_folder(&self.window, &log_file, sender),
+            None => self.show_toast("Kein Log-Ordner: XDG_STATE_HOME bzw. HOME fehlt."),
         }
     }
 
@@ -1692,6 +1706,13 @@ fn attach_drop_target(window: &adw::ApplicationWindow, sender: &ComponentSender<
     window.add_controller(target);
 }
 
+/// Protokolliert jeden neu in der Fehlerkarte angezeigten Fehler (Journal und Logfile).
+fn log_new_error(before: Option<&(String, String)>, after: Option<&(String, String)>) {
+    if let Some((title, detail)) = after.filter(|_| before != after) {
+        error!("{title}: {}", redact_log_text(detail));
+    }
+}
+
 fn build_toast(text: &str) -> adw::Toast {
     adw::Toast::builder().title(text).use_markup(false).build()
 }
@@ -1864,5 +1885,34 @@ fn worker_output_job_id(output: &WorkerOutput) -> Option<u64> {
         | WorkerOutput::GoogleOAuthFailed { .. }
         | WorkerOutput::PreviewReady { .. }
         | WorkerOutput::PreviewFailed { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn new_errors_are_logged_once_and_redacted() {
+        let log = tempfile::NamedTempFile::new().expect("tempfile");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Arc::new(log.reopen().expect("reopen")))
+            .finish();
+        let shown = (
+            "Export fehlgeschlagen".to_owned(),
+            format!("GET /v1?key=AIza{}", "x".repeat(35)),
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            log_new_error(None, Some(&shown));
+            log_new_error(Some(&shown), Some(&shown));
+            log_new_error(Some(&shown), None);
+        });
+
+        let text = std::fs::read_to_string(log.path()).expect("read");
+        assert_eq!(text.matches("Export fehlgeschlagen").count(), 1, "{text}");
+        assert!(text.contains("?key=[REDACTED]"), "{text}");
     }
 }
