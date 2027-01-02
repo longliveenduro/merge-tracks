@@ -1635,7 +1635,6 @@ const fn opt_redacted(present: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1957,13 +1956,12 @@ mod tests {
     #[tokio::test]
     async fn oo7_file_keyring_roundtrip_stores_and_validates_google_oauth() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let file_kr = oo7::file::Keyring::load(
+        let keyring = oo7::Keyring::sandboxed_with_path(
             &dir.path().join("oauth.keyring"),
             oo7::Secret::text("master-secret"),
         )
         .await
         .expect("load file keyring");
-        let keyring = oo7::Keyring::File(Arc::new(file_kr));
 
         let stored = sample_stored(current_unix_secs() + 1800, Some("1//rt"));
         save_oauth_to_oo7(&keyring, &stored).await.expect("save");
