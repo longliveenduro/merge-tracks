@@ -87,7 +87,7 @@ In [`Cargo.toml`](../Cargo.toml) ist unter `[profile.release]` die seit Rust `1.
 ### Systemweit über `.deb` (empfohlen)
 
 ```bash
-sudo apt install ./target/debian/merge-tracks_0.2.1-1_amd64.deb
+sudo apt install ./target/debian/merge-tracks_0.3.0-1_amd64.deb
 ```
 
 Deinstallation:
@@ -114,15 +114,15 @@ Installiert beide Binaries, `.desktop`-Datei (mit absolutem `Exec`-Pfad), SVG-Ic
 
 Der Workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml) erstellt bzw. ergänzt beim Push eines Versions-Tags automatisch ein GitHub Release inklusive `.deb`-Paket, `.sha256`-Prüfsumme und GitHub Build-Provenance-Attestation (SLSA). Dabei synchronisiert er `Cargo.toml`, `Cargo.lock` und `data/io.github.longliveenduro.mergetracks.metainfo.xml` automatisch auf die Tag-Version und committet die Aktualisierung zurück nach `main`.
 
-- **Unterstützte Tags:** Sowohl `v*`-Tags (z. B. `v0.2.2`, `v0.3.0-rc.1`) als auch SemVer-Tags ohne führendes `v` (z. B. `0.2.2`, `0.3.0-rc.1`). Pre-Release-Tags (mit `-`, z. B. `-alpha.1`, `-rc.1`) werden automatisch als GitHub Pre-Release (`--prerelease`) bzw. in AppStream mit `type="development"` markiert.
+- **Unterstützte Tags:** Sowohl `v*`-Tags (z. B. `v0.3.0`, `v0.4.0-rc.1`) als auch SemVer-Tags ohne führendes `v` (z. B. `0.3.0`, `0.4.0-rc.1`). Pre-Release-Tags (mit `-`, z. B. `-alpha.1`, `-rc.1`) werden automatisch als GitHub Pre-Release (`--prerelease`) bzw. in AppStream mit `type="development"` markiert.
 - **Kein Draft-Umweg:** Nach bestandenen Prüfungen wird das Release direkt veröffentlicht; ein erneuter Workflow-Lauf auf demselben Tag aktualisiert Assets (`--clobber`) und Installationshinweise (`merge-release-notes.sh`) idempotent, ohne bestehende `## What's Changed`-Notes zu überschreiben.
 
 ### Standardweg: GitHub „Draft a new release“ (empfohlen)
 
-1. Auf GitHub unter **Releases → Draft a new release** ein neues SemVer-Tag (z. B. `v0.2.2`) auf `main` anlegen, optional Release Notes generieren (**Generate release notes**) und auf **Publish release** klicken.
+1. Auf GitHub unter **Releases → Draft a new release** ein neues SemVer-Tag (z. B. `v0.3.0`) auf `main` anlegen, optional Release Notes generieren (**Generate release notes**) und auf **Publish release** klicken.
 2. Der Release-Workflow aktualisiert `Cargo.toml`, `Cargo.lock` und `data/io.github.longliveenduro.mergetracks.metainfo.xml` automatisch per [`scripts/sync-release-version.sh`](../scripts/sync-release-version.sh), validiert alles, baut und attestiert das `.deb`-Paket mit der neuen Version, pusht den Versions-Commit nach `main` (und zieht das Tag nach, sofern es auf dem aktuellen `main`-Commit lag) und ergänzt im bestehenden Release die Assets sowie die Installations-, SHA256- und Attestation-Hinweise.
 
-*(Alternativ löst auch `git tag -a v0.2.2 -m "Release v0.2.2" && git push origin v0.2.2` denselben Ablauf aus.)*
+*(Alternativ löst auch `git tag -a v0.3.0 -m "Release v0.3.0" && git push origin v0.3.0` denselben Ablauf aus.)*
 
 ### Optionaler manueller Vorab-Weg (für handgeschriebene AppStream-Changelogs)
 
@@ -130,8 +130,8 @@ Wenn vor dem Taggen ein eigener DE/EN-`<release>`-Eintrag in der AppStream-Metai
 
 1. `[workspace.package].version` in [`Cargo.toml`](../Cargo.toml) auf die neue SemVer-Version erhöhen (alle Workspace-Member erben `version.workspace = true`).
 2. `Cargo.lock` aktualisieren (z. B. `cargo check --workspace`).
-3. Neuen `<release version="0.2.2" date="YYYY-MM-DD">`-Eintrag als **obersten** (neuesten) Eintrag in [`data/io.github.longliveenduro.mergetracks.metainfo.xml`](../data/io.github.longliveenduro.mergetracks.metainfo.xml) ergänzen (ein bereits vorhandener oberster Eintrag mit derselben Version bleibt beim automatischen Lauf unverändert erhalten).
-4. Änderungen per Pull Request nach `main` mergen, lokal mit `./scripts/verify-release-version.sh v0.2.2` prüfen und anschließend Tag setzen und pushen.
+3. Neuen `<release version="0.3.0" date="YYYY-MM-DD">`-Eintrag als **obersten** (neuesten) Eintrag in [`data/io.github.longliveenduro.mergetracks.metainfo.xml`](../data/io.github.longliveenduro.mergetracks.metainfo.xml) ergänzen (ein bereits vorhandener oberster Eintrag mit derselben Version bleibt beim automatischen Lauf unverändert erhalten).
+4. Änderungen per Pull Request nach `main` mergen, lokal mit `./scripts/verify-release-version.sh v0.3.0` prüfen und anschließend Tag setzen und pushen.
 
 ### Pipeline-Stufen (`release.yml`)
 

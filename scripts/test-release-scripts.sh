@@ -1497,6 +1497,14 @@ major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
 print(f"{major}.{minor}.{patch + 1}")
 PY
 )"
+    REAL_RELEASE_DATE="$(python3 - "${REPO_ROOT}/data/${APP_ID}.metainfo.xml" <<'PY'
+import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+rel = root.find("releases/release")
+assert rel is not None and rel.attrib.get("date"), "Missing release date in metainfo"
+print(rel.attrib["date"])
+PY
+)"
     for rel_tag in "v${NEXT_VERSION}" "v${NEXT_VERSION}-rc.1"; do
         REAL_COPY="${TMP_DIR}/real-${rel_tag}"
         mkdir -p "${REAL_COPY}/data" "${REAL_COPY}/crates/merge-tracks-core" "${REAL_COPY}/crates/merge-tracks-cli" "${REAL_COPY}/crates/merge-tracks-gui"
@@ -1506,10 +1514,10 @@ PY
         cp "${REPO_ROOT}/crates/merge-tracks-cli/Cargo.toml" "${REAL_COPY}/crates/merge-tracks-cli/Cargo.toml"
         cp "${REPO_ROOT}/crates/merge-tracks-gui/Cargo.toml" "${REAL_COPY}/crates/merge-tracks-gui/Cargo.toml"
         cp "${REPO_ROOT}/data/${APP_ID}.metainfo.xml" "${REAL_COPY}/data/${APP_ID}.metainfo.xml"
-        assert_ok "sync auf Kopie des echten Repos (${rel_tag})" "${SYNC_VERSION}" "${rel_tag}" --repo-root "${REAL_COPY}" --date "2026-12-31"
+        assert_ok "sync auf Kopie des echten Repos (${rel_tag})" "${SYNC_VERSION}" "${rel_tag}" --repo-root "${REAL_COPY}" --date "${REAL_RELEASE_DATE}"
         assert_ok "appstreamcli validate --pedantic --strict (${rel_tag})" appstreamcli validate --pedantic --strict --no-net "${REAL_COPY}/data/${APP_ID}.metainfo.xml"
         if [[ "${rel_tag}" == "v${NEXT_VERSION}-rc.1" ]]; then
-            assert_ok "sync Übergang echtes Repo v${NEXT_VERSION}-rc.1 -> v${NEXT_VERSION}" "${SYNC_VERSION}" "v${NEXT_VERSION}" --repo-root "${REAL_COPY}" --date "2027-01-02"
+            assert_ok "sync Übergang echtes Repo v${NEXT_VERSION}-rc.1 -> v${NEXT_VERSION}" "${SYNC_VERSION}" "v${NEXT_VERSION}" --repo-root "${REAL_COPY}" --date "${REAL_RELEASE_DATE}"
             assert_ok "appstreamcli validate --pedantic --strict nach Übergang v${NEXT_VERSION}" appstreamcli validate --pedantic --strict --no-net "${REAL_COPY}/data/${APP_ID}.metainfo.xml"
         fi
     done
