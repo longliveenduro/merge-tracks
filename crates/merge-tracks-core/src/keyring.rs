@@ -231,7 +231,7 @@ impl ApiKeyStore for SystemKeyring {
 pub(crate) async fn open_system_keyring() -> Result<oo7::Keyring, KeyringError> {
     match open_dbus_keyring().await {
         Ok(keyring) => Ok(keyring),
-        Err(dbus_err) if is_dbus_unavailable(&dbus_err) && oo7::ashpd::is_sandboxed().await => {
+        Err(dbus_err) if is_dbus_unavailable(&dbus_err) && oo7::ashpd::is_sandboxed() => {
             debug!(%dbus_err, "Secret Service nicht erreichbar in Sandbox; versuche Portal-/Datei-Keyring");
             fallback_sandbox_keyring().await
         }
@@ -419,6 +419,9 @@ fn classify_dbus_error(operation: &'static str, err: &oo7::dbus::Error) -> Keyri
 
 fn classify_file_error(operation: &'static str, err: &oo7::file::Error) -> KeyringError {
     match err {
+        oo7::file::Error::Locked => KeyringError::Locked {
+            reason: err.to_string(),
+        },
         oo7::file::Error::Portal(_) | oo7::file::Error::Io(_) => KeyringError::Unavailable {
             reason: err.to_string(),
         },
@@ -656,17 +659,14 @@ impl ApiKeyStore for InMemoryApiKeyStore {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
 
     async fn open_temp_file_keyring(dir: &std::path::Path) -> oo7::Keyring {
         let path = dir.join("default.keyring");
         let secret = oo7::Secret::text("test-keyring-master-secret");
-        let file_kr = oo7::file::Keyring::load(&path, secret)
+        oo7::Keyring::sandboxed_with_path(&path, secret)
             .await
-            .expect("load temp file keyring");
-        oo7::Keyring::File(Arc::new(file_kr))
+            .expect("load temp file keyring")
     }
 
     #[tokio::test]
@@ -937,6 +937,10 @@ mod tests {
                 &oo7::file::Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
             ),
             KeyringError::Unavailable { .. }
+        ));
+        assert!(matches!(
+            classify_file_error("Lesen", &oo7::file::Error::Locked),
+            KeyringError::Locked { .. }
         ));
         assert!(matches!(
             classify_file_error("Lesen", &oo7::file::Error::IncorrectSecret),
