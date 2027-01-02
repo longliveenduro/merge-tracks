@@ -97,11 +97,38 @@
   <url type="contribute">https://github.com/longliveenduro/merge-tracks</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.0" date="2027-01-02">
+      <url type="details">https://github.com/longliveenduro/merge-tracks/releases/tag/v0.3.0</url>
+      <description>
+        <p>Feature and hardening release adding persistent redacted log files, Rust 1.101.0 toolchain support, trimmed release binary paths, and stricter code quality gates.</p>
+        <p xml:lang="de">Feature- und Härtungs-Release mit rotierendem, redigiertem Logfile, Rust-1.101.0-Toolchain-Unterstützung, getrimmten Release-Binary-Pfaden und verschärften Qualitäts-Gates.</p>
+        <ul>
+          <li>Write rotating, redacted log files under XDG_STATE_HOME and add an Open Log Folder action to the GUI menu and error card</li>
+          <li xml:lang="de">Rotierendes, redigiertes Logfile unter XDG_STATE_HOME schreiben und „Log-Ordner öffnen“ im GUI-Menü sowie in der Fehlerkarte ergänzt</li>
+          <li>Harden release binaries with Cargo trim-paths (object) and automated build-path verification in verify-deb.sh</li>
+          <li xml:lang="de">Release-Binaries mit Cargo trim-paths (object) und automatischer Build-Pfad-Prüfung in verify-deb.sh gehärtet</li>
+          <li>Pin Rust toolchain, MSRV, CI, and release workflows to Rust 1.101.0 with updated dependencies</li>
+          <li xml:lang="de">Rust-Toolchain, MSRV sowie CI- und Release-Workflows konsistent auf Rust 1.101.0 gepinnt und Abhängigkeiten aktualisiert</li>
+          <li>Refactor complex modules and tighten CI complexity gates (lizard CCN ≤ 7 and stricter clippy.toml thresholds)</li>
+          <li xml:lang="de">Komplexe Module refaktoriert und CI-Komplexitäts-Gates verschärft (lizard CCN ≤ 7 sowie strengere clippy.toml-Schwellenwerte)</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.2" date="2026-12-31">
       <url type="details">https://github.com/longliveenduro/merge-tracks/releases/tag/v0.2.2</url>
       <description>
-        <p>Release 0.2.2 with improvements and bug fixes. See the GitHub Release notes for details.</p>
-        <p xml:lang="de">Release 0.2.2 mit Verbesserungen und Fehlerbehebungen. Details stehen in den GitHub-Release-Notes.</p>
+        <p>Feature and security release introducing Google Docs OAuth2 support, cleaner audiobook filenames, in-app version display, and workflow supply-chain hardening.</p>
+        <p xml:lang="de">Feature- und Sicherheits-Release mit Google-Docs-OAuth2-Unterstützung, bereinigten Hörbuch-Dateinamen, Versionsanzeige in der App und Supply-Chain-Härtung der Workflows.</p>
+        <ul>
+          <li>Add Google Docs OAuth2 loopback login, native Wayland GUI account management, and Google Docs API v1 scope documents.readonly for documents larger than 10 MB</li>
+          <li xml:lang="de">Google-Docs-OAuth2-Loopback-Flow, native Wayland-GUI-Verwaltung und Google-Docs-API-v1-Scope documents.readonly für Dokumente über 10 MB ergänzt</li>
+          <li>Use the main book title without subtitle in output filenames, support multi-part books, and preserve the full album ID3 tag</li>
+          <li xml:lang="de">Haupt-Buchtitel ohne Untertitel im Zieldateinamen verwenden, mehrteilige Bücher unterstützen und vollständigen album-ID3-Tag erhalten</li>
+          <li>Show the application version in the GUI footer, About dialog, and CLI/GUI --version output</li>
+          <li xml:lang="de">Versionsnummer in GUI-Fußzeile, About-Dialog sowie per CLI/GUI --version anzeigen</li>
+          <li>Harden GitHub Actions workflows with commit-SHA pinning, Dependabot updates, and automated release version syncing</li>
+          <li xml:lang="de">GitHub-Actions-Workflows mit Commit-SHA-Pinning, Dependabot-Updates und automatischer Release-Versionssynchronisierung gehärtet</li>
+        </ul>
       </description>
     </release>
     <release version="0.2.1" date="2026-12-28">
