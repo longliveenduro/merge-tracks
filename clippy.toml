@@ -1,3 +1,3 @@
-cognitive-complexity-threshold = 13
-too-many-lines-threshold = 70
+cognitive-complexity-threshold = 11
+too-many-lines-threshold = 68
 too-many-arguments-threshold = 5

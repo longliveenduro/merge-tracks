@@ -57,7 +57,7 @@ Die Analyse des in Issue #1 verlinkten Google Docs (*Der Antichrist - Fluch auf 
 | Fehler & Logging | `thiserror` (Core), `anyhow` (Apps), `tracing` | Saubere Domänenfehler in der Library, aussagekräftige CLI-/GUI-Diagnosen |
 | Medien-Backend | `ffmpeg` & `ffprobe` (System-Paket, Ubuntu 26.04: `8.0.1`) | Reife Filter-Engine (`silencedetect`, `atrim`, `afade`, `anullsrc`, `concat`), `libmp3lame` und exaktes ID3v2.3-Tagging |
 
-*(Hinweis: Auf dem Zielsystem sind `rustc 1.100.1`, `cargo 1.100.1`, `ffmpeg 8.0.1` und `gh 2.108.0` bestätigt.)*
+*(Hinweis: Auf dem Zielsystem sind `rustc 1.101.0`, `cargo 1.101.0`, `ffmpeg 8.0.1` und `gh 2.108.0` bestätigt.)*
 
 ### 2.2 Entscheidung zur Wayland-GUI: GTK4 + Libadwaita + Relm4
 
@@ -358,4 +358,4 @@ Da das Repository in der Planungsphase noch keinen Produktivcode enthält, exist
 - **Zyklomatische Komplexität:** `lizard` auf `crates/` mit Start-Grenzwert **CCN ≤ 10** (nach Refactorings in Folgetickets schrittweise verschärfbar)
 - **Testabdeckung:** `cargo llvm-cov` zur Verfolgung der Coverage im `merge-tracks-core`
 
-Sobald ein Refactoring in späteren PRs die tatsächliche maximale Komplexität senkt, werden die Schwellenwerte in `clippy.toml` bzw. dem `lizard`-Check gezielt nachgezogen. *(Stand Issue #71: aktive Schwellenwerte auf `lizard CCN <= 7` sowie `clippy.toml` `cognitive-complexity-threshold = 13`, `too-many-lines-threshold = 70`, `too-many-arguments-threshold = 5` verschärft.)*
+Sobald ein Refactoring in späteren PRs die tatsächliche maximale Komplexität senkt, werden die Schwellenwerte in `clippy.toml` bzw. dem `lizard`-Check gezielt nachgezogen. *(Stand Issue #71: `lizard CCN <= 7` sowie `clippy.toml` `13 / 70 / 5`; Stand Issue #76: `clippy.toml` weiter auf `cognitive-complexity-threshold = 11`, `too-many-lines-threshold = 68`, `too-many-arguments-threshold = 5` verschärft.)*

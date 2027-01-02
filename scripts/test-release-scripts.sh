@@ -876,6 +876,208 @@ jobs:
 EOF
 assert_fail "Negativtest: abweichende MSRV-Toolchain (1.85 vs Cargo.toml)" check_msrv_consistency "${REPO_ROOT}/Cargo.toml" "${FIX_WF_MSRV_MISMATCH}"
 
+check_rust_toolchain_consistency() {
+    local cargo_toml="$1"
+    local toolchain_toml="$2"
+    shift 2
+    python3 - "${cargo_toml}" "${toolchain_toml}" "$@" <<'PY'
+import pathlib
+import re
+import sys
+import tomllib
+
+cargo_path = pathlib.Path(sys.argv[1])
+toolchain_path = pathlib.Path(sys.argv[2])
+workflow_paths = [pathlib.Path(p) for p in sys.argv[3:]]
+
+
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def parse_kv(text: str) -> tuple[str, str] | None:
+    stripped = text.strip()
+    if not stripped or stripped.startswith("#") or ":" not in stripped:
+        return None
+    key, value = stripped.split(":", 1)
+    return key.strip(), value.strip()
+
+
+def fail(msg: str) -> None:
+    print(f"FAIL (Toolchain-Konsistenz): {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+workspace = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
+rust_version = workspace.get("workspace", {}).get("package", {}).get("rust-version")
+if not isinstance(rust_version, str) or not re.match(r"^\d+\.\d+(?:\.\d+)?$", rust_version):
+    fail(f"Ungültige oder fehlende workspace.package.rust-version in {cargo_path}: {rust_version!r}")
+
+if not toolchain_path.is_file():
+    fail(f"{toolchain_path} existiert nicht")
+
+toolchain_cfg = tomllib.loads(toolchain_path.read_text(encoding="utf-8"))
+tc_table = toolchain_cfg.get("toolchain", {})
+channel = tc_table.get("channel")
+if not isinstance(channel, str) or not re.match(r"^\d+\.\d+(?:\.\d+)?$", channel):
+    fail(f"Ungültiger oder fehlender [toolchain].channel in {toolchain_path}: {channel!r}")
+
+if channel != rust_version:
+    fail(
+        f"[toolchain].channel ({channel!r}) in {toolchain_path} weicht von "
+        f"workspace.package.rust-version ({rust_version!r}) in {cargo_path} ab"
+    )
+
+components = tc_table.get("components", [])
+if not isinstance(components, list) or not {"rustfmt", "clippy"}.issubset(set(components)):
+    fail(f"[toolchain].components in {toolchain_path} muss 'rustfmt' und 'clippy' enthalten, gefunden: {components!r}")
+
+if not workflow_paths:
+    fail("Keine Workflow-Dateien zur Prüfung übergeben")
+
+total_steps = 0
+for wf_path in workflow_paths:
+    lines = wf_path.read_text(encoding="utf-8").splitlines()
+    in_jobs = False
+    current_job: str | None = None
+    in_steps = False
+    raw_steps: list[list[str]] = []
+
+    def check_job(job_name: str, job_steps: list[list[str]]) -> int:
+        found = 0
+        for raw in job_steps:
+            uses_val = ""
+            with_map: dict[str, str] = {}
+            in_with = False
+            with_key_indent: int | None = None
+            step_key_indent: int | None = None
+            in_step_run = False
+            step_run_indent = 0
+            for sline in raw:
+                sstripped = sline.strip()
+                if not sstripped or sstripped.startswith("#"):
+                    continue
+                sind = indent_of(sline)
+                if in_step_run:
+                    if sind > step_run_indent:
+                        continue
+                    in_step_run = False
+                if step_key_indent is None:
+                    step_key_indent = sind
+                if in_with:
+                    if sind > step_key_indent:
+                        if with_key_indent is None:
+                            with_key_indent = sind
+                        if sind == with_key_indent:
+                            kv = parse_kv(sline)
+                            if kv:
+                                with_map[kv[0]] = kv[1]
+                        continue
+                    in_with = False
+                    with_key_indent = None
+                if sind == step_key_indent:
+                    kv = parse_kv(sline)
+                    if not kv:
+                        continue
+                    k, v = kv
+                    if k == "uses":
+                        uses_val = v
+                    elif k == "with":
+                        in_with = True
+                    elif k == "run" and v in ("|", "|-", ">", ">-"):
+                        in_step_run = True
+                        step_run_indent = sind
+            if uses_val.startswith("dtolnay/rust-toolchain@"):
+                found += 1
+                wf_tc = with_map.get("toolchain", "").strip().strip("'\"")
+                if wf_tc != channel:
+                    fail(
+                        f"{wf_path.name} Job '{job_name}': toolchain {wf_tc!r} weicht von "
+                        f"rust-toolchain.toml ({channel!r}) ab"
+                    )
+        return found
+
+    wf_count = 0
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        ind = indent_of(line)
+        if ind == 0:
+            if current_job is not None:
+                wf_count += check_job(current_job, raw_steps)
+            in_jobs = stripped == "jobs:"
+            current_job = None
+            in_steps = False
+            raw_steps = []
+            continue
+        if in_jobs and ind == 2 and re.match(r"^[A-Za-z0-9_-]+:$", stripped):
+            if current_job is not None:
+                wf_count += check_job(current_job, raw_steps)
+            current_job = stripped[:-1]
+            in_steps = False
+            raw_steps = []
+            continue
+        if in_jobs and current_job is not None:
+            if ind == 4:
+                in_steps = stripped == "steps:"
+                continue
+            if in_steps:
+                if stripped.startswith("- ") and ind == 6:
+                    raw_steps.append(["        " + line[8:]])
+                elif raw_steps:
+                    raw_steps[-1].append(line)
+    if current_job is not None:
+        wf_count += check_job(current_job, raw_steps)
+    if wf_count == 0:
+        fail(f"Kein dtolnay/rust-toolchain-Step in {wf_path} gefunden")
+    total_steps += wf_count
+
+print(
+    f"Toolchain-Konsistenz OK: channel={channel}, {len(workflow_paths)} Workflows, "
+    f"{total_steps} dtolnay/rust-toolchain-Steps abgeglichen."
+)
+PY
+}
+
+assert_ok "Toolchain-Konsistenz Cargo.toml <-> rust-toolchain.toml <-> ci.yml & release.yml" \
+    check_rust_toolchain_consistency \
+    "${REPO_ROOT}/Cargo.toml" \
+    "${REPO_ROOT}/rust-toolchain.toml" \
+    "${REPO_ROOT}/.github/workflows/ci.yml" \
+    "${REPO_ROOT}/.github/workflows/release.yml"
+
+FIX_TC_MISMATCH="${TMP_DIR}/rust-toolchain-mismatch.toml"
+cat > "${FIX_TC_MISMATCH}" <<'EOF'
+[toolchain]
+channel = "1.88"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
+EOF
+assert_fail "Negativtest: abweichende rust-toolchain.toml (1.88 vs Cargo.toml)" \
+    check_rust_toolchain_consistency \
+    "${REPO_ROOT}/Cargo.toml" \
+    "${FIX_TC_MISMATCH}" \
+    "${REPO_ROOT}/.github/workflows/ci.yml"
+
+FIX_WF_STABLE="${TMP_DIR}/wf-stable-toolchain.yml"
+cat > "${FIX_WF_STABLE}" <<'EOF'
+name: Unpinned stable
+on: push
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+EOF
+assert_fail "Negativtest: unpinned toolchain: stable gegen rust-toolchain.toml" \
+    check_rust_toolchain_consistency \
+    "${REPO_ROOT}/Cargo.toml" \
+    "${REPO_ROOT}/rust-toolchain.toml" \
+    "${FIX_WF_STABLE}"
+
 echo ""
 echo "=== 7. Dependabot-Konfiguration prüfen (.github/dependabot.yml) ==="
 check_dependabot_config() {
