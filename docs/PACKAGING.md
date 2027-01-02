@@ -72,6 +72,14 @@ DEB_FILE="$(ls -1t target/debian/merge-tracks_*.deb | head -n 1)"
 
 *(In `.github/workflows/ci.yml` prüft der Job `packaging` zusätzlich die Release-Skripte via `./scripts/test-release-scripts.sh`, erzeugt das `.deb`-Paket automatisch bei jedem Push/PR, validiert es mit `./scripts/verify-deb.sh` und lädt es als Build-Artefakt `merge-tracks-deb-ubuntu` hoch.)*
 
+### Release-Härtung (`trim-paths`)
+
+In [`Cargo.toml`](../Cargo.toml) ist unter `[profile.release]` die seit Rust `1.101.0` stabilisierte Cargo-Option `trim-paths = "object"` aktiviert. Dadurch werden lokale und CI-Runner-Dateipfade (z. B. `/home/...`, `/home/runner/...`, `/.cargo/registry/...`, Sysroot- und Workspace-Pfade) aus den kompilierten Release-Binaries (`merge-tracks`, `merge-tracks-gui`) entfernt bzw. auf generische Präfixe (`/cargo/registry/...`, `/cargo/build-dir/...`, `/rustc/<hash>/...` und relative Workspace-Pfade) normalisiert.
+
+- **Warum `"object"` statt `"all"`?** `"object"` bereinigt die ausgelieferten Executables und Bibliotheken (inkl. `file!()` und Debuginfo), lässt aber lokale Compiler-Diagnosen und IDE-Dateisprünge unverändert.
+- **Keine `.trim-paths.json`-Dateien im Paket:** Beim Standard-Release-Profil (`debug = false`) erzeugt Cargo keine `.trim-paths.json`-Mapping-Dateien; zusätzlich nimmt `[package.metadata.deb].assets` in [`crates/merge-tracks-gui/Cargo.toml`](../crates/merge-tracks-gui/Cargo.toml) nur explizit benannte Dateien auf.
+- **Automatische Absicherung:** `./scripts/verify-deb.sh` prüft beide Binaries im `.deb`-Paket per `strings -a` auf geleakte Build-Pfade sowie auf das Fehlen von `*.trim-paths.json`. `./scripts/test-release-scripts.sh` prüft zusätzlich die `trim-paths = "object"`-Konfiguration in `Cargo.toml`.
+
 ---
 
 ## 5. Installation & Deinstallation

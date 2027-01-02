@@ -12,6 +12,7 @@ Verwendung: $0 <deb-datei> [--expected-version <semver>] [--skip-source-metadata
 Prüft ein erzeugtes merge-tracks-.deb-Paket sowie Desktop- und AppStream-Metadaten:
   - Package, Version (optional gegen SemVer -> Debian-Upstream mit '~'), Depends, Recommends
   - Vollständiger Dateiinhalt (Binaries, .desktop, Metainfo, Icons, Doku) und Ausführbarkeit
+  - Prüfung der Binaries auf fehlende lokale/CI-Build-Pfade (Cargo trim-paths) sowie Ausschluss von *.trim-paths.json
   - desktop-file-validate und appstreamcli validate-tree --pedantic --strict --no-net
 EOF
 }
@@ -60,7 +61,7 @@ if [[ -z "${DEB_FILE}" ]]; then
     exit 1
 fi
 
-for tool in dpkg-deb desktop-file-validate appstreamcli; do
+for tool in dpkg-deb desktop-file-validate appstreamcli strings; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "Fehler: Benötigtes Werkzeug '${tool}' ist nicht installiert." >&2
         exit 1
@@ -131,18 +132,37 @@ for expected in \
     fi
 done
 
+if printf '%s\n' "${CONTENTS}" | grep -qE '\.trim-paths\.json$'; then
+    echo "Fehler: .deb-Paket enthält unerwünschte .trim-paths.json-Dateien." >&2
+    exit 1
+fi
+
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
-dpkg-deb -x "${DEB_FILE}" "${TMP_DIR}"
+EXTRACT_DIR="${TMP_DIR}/root"
+BIN_STRINGS_FILE="${TMP_DIR}/bin.strings"
+mkdir -p "${EXTRACT_DIR}"
+dpkg-deb -x "${DEB_FILE}" "${EXTRACT_DIR}"
 
+FORBIDDEN_PATH_REGEX='(/home/|/Users/|/runner/|/github/workspace|/\.cargo/registry|/\.rustup)'
 for bin in usr/bin/merge-tracks usr/bin/merge-tracks-gui; do
-    if [[ ! -x "${TMP_DIR}/${bin}" ]]; then
+    if [[ ! -x "${EXTRACT_DIR}/${bin}" ]]; then
         echo "Fehler: Binary im Paket ist nicht ausführbar oder fehlt: /${bin}" >&2
+        exit 1
+    fi
+    strings -a "${EXTRACT_DIR}/${bin}" > "${BIN_STRINGS_FILE}"
+    LEAKED_PATHS="$(grep -E -m 5 "${FORBIDDEN_PATH_REGEX}" "${BIN_STRINGS_FILE}" || true)"
+    if [[ -z "${LEAKED_PATHS}" && "${#REPO_ROOT}" -ge 4 ]]; then
+        LEAKED_PATHS="$(grep -F -m 5 -- "${REPO_ROOT}" "${BIN_STRINGS_FILE}" || true)"
+    fi
+    if [[ -n "${LEAKED_PATHS}" ]]; then
+        echo "Fehler: Binary /${bin} im .deb-Paket enthält lokale oder CI-Build-Pfade:" >&2
+        printf '%s\n' "${LEAKED_PATHS}" >&2
         exit 1
     fi
 done
 
-desktop-file-validate "${TMP_DIR}/usr/share/applications/${APP_ID}.desktop"
-appstreamcli validate-tree --pedantic --strict --no-net "${TMP_DIR}"
+desktop-file-validate "${EXTRACT_DIR}/usr/share/applications/${APP_ID}.desktop"
+appstreamcli validate-tree --pedantic --strict --no-net "${EXTRACT_DIR}"
 
 echo "Paketprüfung OK: ${DEB_FILE}"

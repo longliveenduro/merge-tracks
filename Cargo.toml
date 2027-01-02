@@ -48,3 +48,6 @@ all = { level = "warn", priority = -1 }
 cognitive_complexity = "deny"
 too_many_lines = "warn"
 too_many_arguments = "warn"
+
+[profile.release]
+trim-paths = "object"
