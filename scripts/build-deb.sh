@@ -30,7 +30,8 @@ echo ""
 echo "Paket erstellt: ${DEB_FILE}"
 if command -v dpkg-deb >/dev/null 2>&1 \
     && command -v desktop-file-validate >/dev/null 2>&1 \
-    && command -v appstreamcli >/dev/null 2>&1; then
+    && command -v appstreamcli >/dev/null 2>&1 \
+    && command -v strings >/dev/null 2>&1; then
     "${SCRIPT_DIR}/verify-deb.sh" "${DEB_FILE}" --skip-source-metadata
 elif command -v dpkg-deb >/dev/null 2>&1; then
     dpkg-deb --info "${DEB_FILE}"

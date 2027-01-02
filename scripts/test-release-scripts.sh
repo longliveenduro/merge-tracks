@@ -157,8 +157,94 @@ for bad_tag in v0.2 vv0.2.0 v01.2.0 release-0.2.0; do
 done
 
 echo ""
-echo "=== 4. Negativtest für verify-deb.sh ==="
+echo "=== 4. Tests für verify-deb.sh (inkl. Build-Pfad-Prüfung) ==="
 assert_fail "verify-deb.sh mit fehlender .deb-Datei" "${VERIFY_DEB}" "${TMP_DIR}/nicht-vorhanden.deb"
+
+if command -v dpkg-deb >/dev/null 2>&1 \
+    && command -v desktop-file-validate >/dev/null 2>&1 \
+    && command -v appstreamcli >/dev/null 2>&1 \
+    && command -v strings >/dev/null 2>&1; then
+    make_deb_fixture() {
+        local out_deb="$1"
+        local cli_body="$2"
+        local gui_body="$3"
+        local include_trim_json="${4:-0}"
+        local stage="${out_deb}.stage"
+        local arch
+        arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+
+        rm -rf "${stage}" "${out_deb}"
+        mkdir -p \
+            "${stage}/DEBIAN" \
+            "${stage}/usr/bin" \
+            "${stage}/usr/share/applications" \
+            "${stage}/usr/share/metainfo" \
+            "${stage}/usr/share/icons/hicolor/scalable/apps" \
+            "${stage}/usr/share/icons/hicolor/symbolic/apps" \
+            "${stage}/usr/share/doc/merge-tracks"
+
+        cat > "${stage}/DEBIAN/control" <<EOF
+Package: merge-tracks
+Version: ${REAL_VERSION/-/\~}-1
+Section: sound
+Priority: optional
+Architecture: ${arch}
+Maintainer: Test <test@example.com>
+Depends: ffmpeg, libgtk-4-1, libadwaita-1-0
+Recommends: gnome-keyring
+Description: Test fixture for verify-deb.sh
+EOF
+
+        printf '%s\n' "${cli_body}" > "${stage}/usr/bin/merge-tracks"
+        chmod 755 "${stage}/usr/bin/merge-tracks"
+        printf '%s\n' "${gui_body}" > "${stage}/usr/bin/merge-tracks-gui"
+        chmod 755 "${stage}/usr/bin/merge-tracks-gui"
+
+        if [[ "${include_trim_json}" == "1" ]]; then
+            printf '{"v":1}\n' > "${stage}/usr/bin/merge-tracks.trim-paths.json"
+            chmod 644 "${stage}/usr/bin/merge-tracks.trim-paths.json"
+        fi
+
+        cp "${REPO_ROOT}/data/${APP_ID}.desktop" "${stage}/usr/share/applications/${APP_ID}.desktop"
+        cp "${REPO_ROOT}/data/${APP_ID}.metainfo.xml" "${stage}/usr/share/metainfo/${APP_ID}.metainfo.xml"
+        cp "${REPO_ROOT}/data/icons/hicolor/scalable/apps/${APP_ID}.svg" "${stage}/usr/share/icons/hicolor/scalable/apps/${APP_ID}.svg"
+        cp "${REPO_ROOT}/data/icons/hicolor/symbolic/apps/${APP_ID}-symbolic.svg" "${stage}/usr/share/icons/hicolor/symbolic/apps/${APP_ID}-symbolic.svg"
+        cp "${REPO_ROOT}/Readme.md" "${stage}/usr/share/doc/merge-tracks/Readme.md"
+        cp "${REPO_ROOT}/docs/PACKAGING.md" "${stage}/usr/share/doc/merge-tracks/PACKAGING.md"
+        chmod 644 \
+            "${stage}/usr/share/applications/${APP_ID}.desktop" \
+            "${stage}/usr/share/metainfo/${APP_ID}.metainfo.xml" \
+            "${stage}/usr/share/icons/hicolor/scalable/apps/${APP_ID}.svg" \
+            "${stage}/usr/share/icons/hicolor/symbolic/apps/${APP_ID}-symbolic.svg" \
+            "${stage}/usr/share/doc/merge-tracks/Readme.md" \
+            "${stage}/usr/share/doc/merge-tracks/PACKAGING.md"
+
+        dpkg-deb --root-owner-group --build "${stage}" "${out_deb}" >/dev/null
+    }
+
+    DEB_CLEAN="${TMP_DIR}/clean.deb"
+    CLEAN_BODY=$'#!/bin/sh\necho /cargo/registry/25cdd57fae9f0462/tokio-1.55.1/src/lib.rs\necho /rustc/4fe83d837/library/std/src/path.rs\necho crates/merge-tracks-core/src/pipeline.rs'
+    make_deb_fixture "${DEB_CLEAN}" "${CLEAN_BODY}" "${CLEAN_BODY}"
+    assert_ok "verify-deb.sh akzeptiert sauberes Fixture mit getrimmten Pfaden" \
+        "${VERIFY_DEB}" "${DEB_CLEAN}" --expected-version "${REAL_VERSION}" --skip-source-metadata
+
+    DEB_LEAK_CI="${TMP_DIR}/leak-ci.deb"
+    LEAK_CI_BODY=$'#!/bin/sh\necho /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.55.1/src/lib.rs'
+    make_deb_fixture "${DEB_LEAK_CI}" "${LEAK_CI_BODY}" "${CLEAN_BODY}"
+    assert_fail "verify-deb.sh lehnt geleakten CI-Pfad in merge-tracks ab" \
+        "${VERIFY_DEB}" "${DEB_LEAK_CI}" --expected-version "${REAL_VERSION}" --skip-source-metadata
+
+    DEB_LEAK_REPO="${TMP_DIR}/leak-repo.deb"
+    LEAK_REPO_BODY=$'#!/bin/sh\necho '"${REPO_ROOT}/crates/merge-tracks-gui/src/main.rs"
+    make_deb_fixture "${DEB_LEAK_REPO}" "${CLEAN_BODY}" "${LEAK_REPO_BODY}"
+    assert_fail "verify-deb.sh lehnt geleakten Repo-Pfad in merge-tracks-gui ab" \
+        "${VERIFY_DEB}" "${DEB_LEAK_REPO}" --expected-version "${REAL_VERSION}" --skip-source-metadata
+
+    DEB_TRIM_JSON="${TMP_DIR}/trim-json.deb"
+    make_deb_fixture "${DEB_TRIM_JSON}" "${CLEAN_BODY}" "${CLEAN_BODY}" 1
+    assert_fail "verify-deb.sh lehnt .trim-paths.json im Paket ab" \
+        "${VERIFY_DEB}" "${DEB_TRIM_JSON}" --expected-version "${REAL_VERSION}" --skip-source-metadata
+fi
 
 echo ""
 echo "=== 5. Release-Workflow-Prüfungen (release.yml) ==="
@@ -1077,6 +1163,49 @@ assert_fail "Negativtest: unpinned toolchain: stable gegen rust-toolchain.toml" 
     "${REPO_ROOT}/Cargo.toml" \
     "${REPO_ROOT}/rust-toolchain.toml" \
     "${FIX_WF_STABLE}"
+
+check_release_trim_paths() {
+    local cargo_toml="$1"
+    python3 - "${cargo_toml}" <<'PY'
+import pathlib
+import sys
+import tomllib
+
+cargo_path = pathlib.Path(sys.argv[1])
+data = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
+trim_paths = data.get("profile", {}).get("release", {}).get("trim-paths")
+if trim_paths != "object":
+    print(
+        f"FAIL (trim-paths): {cargo_path} muss [profile.release] trim-paths = 'object' "
+        f"setzen, gefunden: {trim_paths!r}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print(f"trim-paths OK: {cargo_path} setzt [profile.release] trim-paths = \"object\".")
+PY
+}
+
+assert_ok "Release-Profil setzt trim-paths = \"object\" (Cargo.toml)" \
+    check_release_trim_paths "${REPO_ROOT}/Cargo.toml"
+
+FIX_NO_PROFILE="${TMP_DIR}/cargo-no-release-profile.toml"
+cat > "${FIX_NO_PROFILE}" <<'EOF'
+[workspace]
+members = []
+EOF
+assert_fail "Negativtest: Cargo.toml ohne [profile.release]" \
+    check_release_trim_paths "${FIX_NO_PROFILE}"
+
+FIX_TRIM_NONE="${TMP_DIR}/cargo-trim-none.toml"
+cat > "${FIX_TRIM_NONE}" <<'EOF'
+[workspace]
+members = []
+
+[profile.release]
+trim-paths = "none"
+EOF
+assert_fail "Negativtest: Cargo.toml mit trim-paths = \"none\"" \
+    check_release_trim_paths "${FIX_TRIM_NONE}"
 
 echo ""
 echo "=== 7. Dependabot-Konfiguration prüfen (.github/dependabot.yml) ==="
